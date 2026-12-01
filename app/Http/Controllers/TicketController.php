@@ -224,14 +224,19 @@ class TicketController extends Controller
     {
 
         $user = $request->user();
-        $newTicketStageId = TicketStage::where('system_key', 'new')->value('id');
-        $closedTicketStageId = TicketStage::where('system_key', 'closed')->value('id');
 
         $fields = $request->validate([
             'description' => 'required|string',
             'type_id' => 'required|int',
             'referer_it' => 'required|int',
+            'is_open_mail_blocked' => 'sometimes|boolean',
         ]);
+
+        $isOpenMailBlocked = (bool) ($fields['is_open_mail_blocked'] ?? false);
+        abort_if($isOpenMailBlocked && ! $user->is_superadmin, 403);
+
+        $newTicketStageId = TicketStage::where('system_key', 'new')->value('id');
+        $closedTicketStageId = TicketStage::where('system_key', 'closed')->value('id');
 
         DB::beginTransaction();
 
@@ -322,6 +327,7 @@ class TicketController extends Controller
                 'is_billable' => $ticketType['expected_is_billable'],
                 'referer_it_id' => $request->referer_it ?? null,
                 'referer_id' => $request->referer ?? null,
+                'is_open_mail_blocked' => $isOpenMailBlocked,
                 'scheduled_duration' => $request->scheduledDuration ?? null,
                 'project_expected_duration' => $request->projectExpectedDuration ?? null,
                 'project_name' => $request->projectName ?? null,

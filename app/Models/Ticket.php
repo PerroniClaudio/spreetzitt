@@ -51,6 +51,7 @@ class Ticket extends Model
         'no_user_response',
         'referer_id',
         'referer_it_id',
+        'is_open_mail_blocked',
         'assigned',
         'last_assignment_id',
         'scheduled_duration',
@@ -64,9 +65,14 @@ class Ticket extends Model
         'contract_id',
     ];
 
+    protected $hidden = [
+        'is_open_mail_blocked',
+    ];
+
     protected $casts = [
         'assigned' => 'boolean',
         'is_main' => 'boolean',
+        'is_open_mail_blocked' => 'boolean',
         'bill_date' => 'date:Y-m-d',
         'project_start' => 'date:Y-m-d',
         'project_end' => 'date:Y-m-d',

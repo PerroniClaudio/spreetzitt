@@ -1,6 +1,10 @@
 @component('mail::message', ['brand_url' => $brand_url, 'previewText' => $previewText])
 ## Apertura {{ $category->is_problem ? 'Incident' : 'Request' }}
 
+@if($mailType === 'admin' && $ticket->is_open_mail_blocked)
+**La mail di apertura non è stata inviata ai destinatari lato cliente.**
+@endif
+
 @if(in_array($mailType, ["user", "referer", "referer_it"]))
 <p style="font-size: 11px; line-height: 12px;">
   <span style="font-size: 14px;"><b>Si prega di non rispondere a questa email.</b></span> Per comunicare col supporto in merito a questo ticket, 

@@ -54,7 +54,9 @@ class SendOpenTicketEmail implements ShouldQueue
         $this->sendEmailOnce($sentEmails, $groupEmail, function (string $email) use ($company, $ticketType, $category, $adminLink): void {
             Mail::to($email)->send(new OpenTicketEmail($this->ticket, $company, $ticketType, $category, $adminLink, $this->brand_url, 'admin'));
         });
-        // Altrimenti si potrebbe inviare una mail al supporto per avvisare che il gruppo non ha un indirizzo email associato. Utile solo per i gruppi preesistenti.
+        if ($this->ticket->is_open_mail_blocked) {
+            return;
+        }
 
         // Se l'utente che ha creato il ticket non è admin invia la mail anche a lui (se la sua è valida).
         if (! $ticketUser['is_admin']) {
