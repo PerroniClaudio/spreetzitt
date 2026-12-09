@@ -116,6 +116,30 @@ it('generates import templates with visible lists and dropdowns limited to the s
         ->and($softwareAssignationWorkbook->getSheetByName('Tendine')->getCell('A2')->getValue())->toBe("{$software->id} - {$software->vendor} {$software->product_name} ({$software->company_asset_number})")
         ->and($softwareAssignationWorkbook->getSheetByName('Tendine')->getSheetState())->toBe(\PhpOffice\PhpSpreadsheet\Worksheet\Worksheet::SHEETSTATE_HIDDEN);
 
+    $multiCompanyLabel = "{$allowedUser->id} - {$allowedUser->surname} {$allowedUser->name} {$allowedUser->email} ({$allowedCompany->name} | {$unavailableCompany->name})";
+    foreach ([
+        [$softwareWorkbook, 'F', ['P' => '=UtentiSoftware'], 'Q'],
+        [$softwareAssignationWorkbook, 'D', ['C' => '=UtentiSoftwareDaAssociare', 'E' => '=UtentiSoftwareDaRimuovere'], 'F'],
+        [$assignationWorkbook, 'D', ['C' => '=UtentiHardwareDaAssociare', 'E' => '=UtentiHardwareDaRimuovere'], 'F'],
+    ] as [$workbook, $lookupColumn, $userDropdowns, $responsibleColumn]) {
+        $labels = $workbook->getSheetByName('Tendine')->rangeToArray($lookupColumn.'2:'.$lookupColumn.'100');
+        expect(array_column($labels, 0))->toContain($multiCompanyLabel);
+
+        $sheet = $workbook->getSheet(0);
+        expect($sheet->getDataValidation($responsibleColumn.'2')->getErrorStyle())->toBe(DataValidation::STYLE_STOP);
+        foreach ($userDropdowns as $column => $formula) {
+            foreach ([2, 1000] as $row) {
+                $cell = $column.$row;
+                $validation = $sheet->getDataValidation($cell);
+                expect($validation->getFormula1())->toBe($formula)
+                    ->and($validation->getShowDropDown())->toBeTrue()
+                    ->and($validation->getShowErrorMessage())->toBeTrue()
+                    ->and($validation->getErrorStyle())->toBe(DataValidation::STYLE_INFORMATION)
+                    ->and($sheet->getStyle($cell)->getNumberFormat()->getFormatCode())->toBe('@');
+            }
+        }
+    }
+
     $usersWorkbook = workbookFor(new UserTemplateExport($authUser));
     $usersSheet = $usersWorkbook->getSheetByName('Utenti');
     $usersLists = $usersWorkbook->getSheetByName('Tendine');
@@ -242,16 +266,26 @@ it('creates users from a filled template row and ignores empty dropdown rows', f
         ->city->toBe('Città del Vaticano');
 });
 
-it('imports software and assignations from dropdown labels', function () {
+it('imports software and assignations from dropdown labels and manually entered user IDs', function () {
     $company = Company::factory()->create();
+    $newCompany = Company::factory()->create();
     $authUser = User::factory()->create(['is_admin' => true, 'password' => Hash::make('password')]);
     $responsibleUser = User::factory()->create(['is_admin' => true, 'password' => Hash::make('password')]);
+    $assignedUser = User::factory()->create(['password' => Hash::make('password')]);
+    $secondUser = User::factory()->create(['password' => Hash::make('password')]);
+    $assignedUser->companies()->attach([$company->id, $newCompany->id]);
+    $secondUser->companies()->attach($newCompany);
     $softwareType = SoftwareType::query()->create(['name' => 'Utility test']);
     $path = templatePathFor(new SoftwareTemplateExport($authUser));
     $workbook = IOFactory::load($path);
+    $lookupSheet = $workbook->getSheetByName('Tendine');
+    $selectedUser = collect($lookupSheet->rangeToArray('F2:F'.$lookupSheet->getHighestDataRow('F')))
+        ->pluck(0)
+        ->first(fn ($label) => str_starts_with((string) $label, $assignedUser->id.' - '));
+    expect($selectedUser)->not->toBeNull();
 
     $workbook->getSheetByName('Software')->fromArray([
-        ['Acme import', 'Prodotto test', null, null, 'CESPITE-'.uniqid(), null, null, null, null, null, 'No', null, null, "{$company->id} - {$company->name}", "{$softwareType->id} - {$softwareType->name}", null, "{$responsibleUser->id} - {$responsibleUser->surname} {$responsibleUser->name} {$responsibleUser->email} ()"],
+        ['Acme import', 'Prodotto test', null, null, 'CESPITE-'.uniqid(), null, null, null, null, null, 'No', null, null, "{$company->id} - {$company->name}", "{$softwareType->id} - {$softwareType->name}", $selectedUser, "{$responsibleUser->id} - {$responsibleUser->surname} {$responsibleUser->name} {$responsibleUser->email} ()"],
     ], null, 'A2');
     IOFactory::createWriter($workbook, 'Xlsx')->save($path);
 
@@ -261,20 +295,21 @@ it('imports software and assignations from dropdown labels', function () {
     $software = Software::query()->where('vendor', 'Acme import')->firstOrFail();
 
     expect($software->company_id)->toBe($company->id)
-        ->and($software->software_type_id)->toBe($softwareType->id);
+        ->and($software->software_type_id)->toBe($softwareType->id)
+        ->and($software->users()->get()->modelKeys())->toBe([$assignedUser->id]);
 
-    $newCompany = Company::factory()->create();
     $assignationPath = templatePathFor(new SoftwareAssignationTemplateExport($authUser));
     $assignationWorkbook = IOFactory::load($assignationPath);
     $assignationWorkbook->getSheetByName('Assegnazioni software')->fromArray([
-        ["{$software->id} - {$software->vendor} {$software->product_name} ({$software->company_asset_number})", "{$newCompany->id} - {$newCompany->name}", null, "{$company->id} - {$company->name}", null, "{$responsibleUser->id} - {$responsibleUser->surname} {$responsibleUser->name} {$responsibleUser->email} ()"],
+        ["{$software->id} - {$software->vendor} {$software->product_name} ({$software->company_asset_number})", "{$newCompany->id} - {$newCompany->name}", "{$assignedUser->id},{$secondUser->id}", "{$company->id} - {$company->name}", null, "{$responsibleUser->id} - {$responsibleUser->surname} {$responsibleUser->name} {$responsibleUser->email} ()"],
     ], null, 'A2');
     IOFactory::createWriter($assignationWorkbook, 'Xlsx')->save($assignationPath);
 
     Excel::import(new SoftwareAssignationsImport($authUser), $assignationPath);
     unlink($assignationPath);
 
-    expect($software->fresh()->company_id)->toBe($newCompany->id);
+    expect($software->fresh()->company_id)->toBe($newCompany->id)
+        ->and($software->users()->orderBy('users.id')->get()->modelKeys())->toBe([$assignedUser->id, $secondUser->id]);
 });
 
 it('extracts IDs from dropdown labels while accepting plain IDs', function () {

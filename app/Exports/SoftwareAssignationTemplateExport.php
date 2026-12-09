@@ -10,6 +10,7 @@ use Maatwebsite\Excel\Concerns\WithEvents;
 use Maatwebsite\Excel\Events\AfterSheet;
 use PhpOffice\PhpSpreadsheet\Cell\DataValidation;
 use PhpOffice\PhpSpreadsheet\NamedRange;
+use PhpOffice\PhpSpreadsheet\Style\NumberFormat;
 
 class SoftwareAssignationTemplateExport implements FromArray, WithEvents
 {
@@ -76,9 +77,9 @@ class SoftwareAssignationTemplateExport implements FromArray, WithEvents
         $headers = [
             'ID software *',
             'ID azienda da associare',
-            'ID utente/i da associare (separati da virgola)',
+            'ID utente/i da associare (scegli dalla tendina o digita gli ID separati da virgola)',
             "ID azienda da rimuovere (rimuovendo l'associazione con l'azienda verranno rimosse anche quelle coi rispettivi utenti)",
-            'ID utente/i da rimuovere (separati da virgola)',
+            'ID utente/i da rimuovere (scegli dalla tendina o digita gli ID separati da virgola)',
             "ID responsabile dell'assegnazione (deve essere admin o del supporto). Se non indicato viene impostato l'ID di chi carica il file.",
         ];
 
@@ -104,9 +105,9 @@ class SoftwareAssignationTemplateExport implements FromArray, WithEvents
 
         $this->addListValidation($event, 'A', 'SoftwareAssegnazioni', 1, count($this->software));
         $this->addListValidation($event, 'B', 'AziendeSoftwareDaAssociare', 2, count($this->companies));
-        $this->addListValidation($event, 'C', 'UtentiSoftwareDaAssociare', 4, count($this->assignableUsers));
+        $this->addListValidation($event, 'C', 'UtentiSoftwareDaAssociare', 4, count($this->assignableUsers), allowManualEntry: true);
         $this->addListValidation($event, 'D', 'AziendeSoftwareDaRimuovere', 2, count($this->companies));
-        $this->addListValidation($event, 'E', 'UtentiSoftwareDaRimuovere', 4, count($this->assignableUsers));
+        $this->addListValidation($event, 'E', 'UtentiSoftwareDaRimuovere', 4, count($this->assignableUsers), allowManualEntry: true);
         $this->addListValidation($event, 'F', 'ResponsabiliSoftwareAssegnazioni', 3, count($this->responsibleUsers));
 
         $lookupSheet->setSheetState(\PhpOffice\PhpSpreadsheet\Worksheet\Worksheet::SHEETSTATE_HIDDEN);
@@ -114,7 +115,7 @@ class SoftwareAssignationTemplateExport implements FromArray, WithEvents
 
     private function responsibleUserLabel(User $user): string
     {
-        $companies = $user->companies->pluck('name')->join(', ');
+        $companies = $user->companies->pluck('name')->join(' | ');
 
         return "{$user->id} - {$user->surname} {$user->name} {$user->email} ({$companies})";
     }
@@ -129,25 +130,34 @@ class SoftwareAssignationTemplateExport implements FromArray, WithEvents
         }
     }
 
-    private function addListValidation(AfterSheet $event, string $column, string $name, int $lookupColumn, int $count): void
+    private function addListValidation(AfterSheet $event, string $column, string $name, int $lookupColumn, int $count, bool $allowManualEntry = false): void
     {
+        $sheet = $event->sheet->getDelegate();
+        if ($allowManualEntry) {
+            $sheet->getStyle($column.'2:'.$column.'1000')->getNumberFormat()->setFormatCode(NumberFormat::FORMAT_TEXT);
+        }
+
         if ($count === 0) {
             return;
         }
 
-        $sheet = $event->sheet->getDelegate();
         $lookupSheet = $sheet->getParent()->getSheetByName('Tendine');
         $letter = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::stringFromColumnIndex($lookupColumn);
         $sheet->getParent()->addNamedRange(new NamedRange($name, $lookupSheet, '$'.$letter.'$2:$'.$letter.'$'.($count + 1)));
 
         $validation = $sheet->getDataValidation($column.'2');
         $validation->setType(DataValidation::TYPE_LIST);
-        $validation->setErrorStyle(DataValidation::STYLE_STOP);
+        $validation->setErrorStyle($allowManualEntry ? DataValidation::STYLE_INFORMATION : DataValidation::STYLE_STOP);
         $validation->setAllowBlank(true);
         $validation->setShowDropDown(true);
         $validation->setShowErrorMessage(true);
-        $validation->setErrorTitle('Valore non valido');
-        $validation->setError('Seleziona un valore presente nell’elenco.');
+        if ($allowManualEntry) {
+            $validation->setErrorTitle('ID utenti inseriti a mano');
+            $validation->setError('Se hai inserito gli ID numerici separati da virgola, premi OK per conservarli.');
+        } else {
+            $validation->setErrorTitle('Valore non valido');
+            $validation->setError('Seleziona un valore presente nell’elenco.');
+        }
         $validation->setFormula1('='.$name);
 
         for ($row = 3; $row <= 1000; $row++) {

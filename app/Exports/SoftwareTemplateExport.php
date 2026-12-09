@@ -10,6 +10,7 @@ use Maatwebsite\Excel\Concerns\WithEvents;
 use Maatwebsite\Excel\Events\AfterSheet;
 use PhpOffice\PhpSpreadsheet\Cell\DataValidation;
 use PhpOffice\PhpSpreadsheet\NamedRange;
+use PhpOffice\PhpSpreadsheet\Style\NumberFormat;
 
 class SoftwareTemplateExport implements FromArray, WithEvents
 {
@@ -86,7 +87,7 @@ class SoftwareTemplateExport implements FromArray, WithEvents
             'Note',
             'ID Azienda',
             'ID Tipo software',
-            'ID utenti (separati da virgola)',
+            'ID utenti (scegli dalla tendina o digita gli ID separati da virgola)',
             "ID utente responsabile dell'assegnazione (deve essere admin o del supporto)",
         ];
 
@@ -116,7 +117,7 @@ class SoftwareTemplateExport implements FromArray, WithEvents
         $this->addListValidation($event, 'L', 'StatiSoftware', 5, count(config('app.software_statuses')));
         $this->addListValidation($event, 'N', 'AziendeSoftware', 1, count($this->companies));
         $this->addListValidation($event, 'O', 'TipiSoftware', 2, count($this->softwareTypes));
-        $this->addListValidation($event, 'P', 'UtentiSoftware', 6, count($this->assignableUsers));
+        $this->addListValidation($event, 'P', 'UtentiSoftware', 6, count($this->assignableUsers), allowManualEntry: true);
         $this->addListValidation($event, 'Q', 'ResponsabiliSoftware', 3, count($this->responsibleUsers));
 
         $lookupSheet->setSheetState(\PhpOffice\PhpSpreadsheet\Worksheet\Worksheet::SHEETSTATE_HIDDEN);
@@ -124,7 +125,7 @@ class SoftwareTemplateExport implements FromArray, WithEvents
 
     private function responsibleUserLabel(User $user): string
     {
-        $companies = $user->companies->pluck('name')->join(', ');
+        $companies = $user->companies->pluck('name')->join(' | ');
 
         return "{$user->id} - {$user->surname} {$user->name} {$user->email} ({$companies})";
     }
@@ -139,25 +140,34 @@ class SoftwareTemplateExport implements FromArray, WithEvents
         }
     }
 
-    private function addListValidation(AfterSheet $event, string $column, string $name, int $lookupColumn, int $count): void
+    private function addListValidation(AfterSheet $event, string $column, string $name, int $lookupColumn, int $count, bool $allowManualEntry = false): void
     {
+        $sheet = $event->sheet->getDelegate();
+        if ($allowManualEntry) {
+            $sheet->getStyle($column.'2:'.$column.'1000')->getNumberFormat()->setFormatCode(NumberFormat::FORMAT_TEXT);
+        }
+
         if ($count === 0) {
             return;
         }
 
-        $sheet = $event->sheet->getDelegate();
         $lookupSheet = $sheet->getParent()->getSheetByName('Tendine');
         $letter = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::stringFromColumnIndex($lookupColumn);
         $sheet->getParent()->addNamedRange(new NamedRange($name, $lookupSheet, '$'.$letter.'$2:$'.$letter.'$'.($count + 1)));
 
         $validation = $sheet->getDataValidation($column.'2');
         $validation->setType(DataValidation::TYPE_LIST);
-        $validation->setErrorStyle(DataValidation::STYLE_STOP);
+        $validation->setErrorStyle($allowManualEntry ? DataValidation::STYLE_INFORMATION : DataValidation::STYLE_STOP);
         $validation->setAllowBlank(true);
         $validation->setShowDropDown(true);
         $validation->setShowErrorMessage(true);
-        $validation->setErrorTitle('Valore non valido');
-        $validation->setError('Seleziona un valore presente nell’elenco.');
+        if ($allowManualEntry) {
+            $validation->setErrorTitle('ID utenti inseriti a mano');
+            $validation->setError('Se hai inserito gli ID numerici separati da virgola, premi OK per conservarli.');
+        } else {
+            $validation->setErrorTitle('Valore non valido');
+            $validation->setError('Seleziona un valore presente nell’elenco.');
+        }
         $validation->setFormula1('='.$name);
 
         for ($row = 3; $row <= 1000; $row++) {
