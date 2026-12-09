@@ -10,6 +10,7 @@ use Maatwebsite\Excel\Concerns\WithEvents;
 use Maatwebsite\Excel\Events\AfterSheet;
 use PhpOffice\PhpSpreadsheet\Cell\DataValidation;
 use PhpOffice\PhpSpreadsheet\NamedRange;
+use PhpOffice\PhpSpreadsheet\Style\NumberFormat;
 
 class HardwareTemplateExport implements FromArray, WithEvents
 {
@@ -86,7 +87,7 @@ class HardwareTemplateExport implements FromArray, WithEvents
             'Note',
             'Uso esclusivo (Si/No)',
             'ID Azienda',
-            'ID utenti (solo i numeri separati da virgola)',
+            'ID utenti (scegli dalla tendina o digita gli ID separati da virgola)',
             "ID utente responsabile dell'assegnazione",
             'Posizione',
             "Stato all'acquisto",
@@ -121,7 +122,8 @@ class HardwareTemplateExport implements FromArray, WithEvents
         $this->addListValidation($event, 'F', 'ProprietaHardware', 2, count(config('app.hardware_ownership_types')));
         $this->addListValidation($event, 'K', 'SiNoUsoEsclusivo', 8, 2);
         $this->addListValidation($event, 'L', 'AziendeHardware', 3, count($this->companies));
-        $this->addListValidation($event, 'M', 'UtentiHardware', 9, count($this->assignableUsers));
+        $event->sheet->getDelegate()->getStyle('M2:M1000')->getNumberFormat()->setFormatCode(NumberFormat::FORMAT_TEXT);
+        $this->addListValidation($event, 'M', 'UtentiHardware', 9, count($this->assignableUsers), allowManualEntry: true);
         $this->addListValidation($event, 'N', 'UtentiResponsabiliHardware', 4, count($this->responsibleUsers));
         $this->addListValidation($event, 'O', 'PosizioniHardware', 5, count(config('app.hardware_positions')));
         $this->addListValidation($event, 'P', 'StatiAcquistoHardware', 6, count(config('app.hardware_statuses_at_purchase')));
@@ -133,7 +135,7 @@ class HardwareTemplateExport implements FromArray, WithEvents
 
     private function responsibleUserLabel(User $user): string
     {
-        $companies = $user->companies->pluck('name')->join(', ');
+        $companies = $user->companies->pluck('name')->join(' | ');
 
         return "{$user->id} - {$user->surname} {$user->name} {$user->email} ({$companies})";
     }
@@ -150,7 +152,7 @@ class HardwareTemplateExport implements FromArray, WithEvents
         }
     }
 
-    private function addListValidation(AfterSheet $event, string $column, string $name, int $lookupColumn, int $count): void
+    private function addListValidation(AfterSheet $event, string $column, string $name, int $lookupColumn, int $count, bool $allowManualEntry = false): void
     {
         if ($count === 0) {
             return;
@@ -163,12 +165,14 @@ class HardwareTemplateExport implements FromArray, WithEvents
 
         $validation = $sheet->getDataValidation($column.'2');
         $validation->setType(DataValidation::TYPE_LIST);
-        $validation->setErrorStyle(DataValidation::STYLE_STOP);
+        $validation->setErrorStyle($allowManualEntry ? DataValidation::STYLE_INFORMATION : DataValidation::STYLE_STOP);
         $validation->setAllowBlank(true);
         $validation->setShowDropDown(true);
         $validation->setShowErrorMessage(true);
-        $validation->setErrorTitle('Valore non valido');
-        $validation->setError('Seleziona un valore presente nell’elenco.');
+        $validation->setErrorTitle($allowManualEntry ? 'ID utenti inseriti a mano' : 'Valore non valido');
+        $validation->setError($allowManualEntry
+            ? 'Se hai inserito gli ID numerici separati da virgola, premi OK per conservarli.'
+            : 'Seleziona un valore presente nell’elenco.');
         $validation->setFormula1('='.$name);
 
         for ($row = 3; $row <= 1000; $row++) {

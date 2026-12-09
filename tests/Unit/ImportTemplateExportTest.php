@@ -25,6 +25,7 @@ use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Queue;
 use Maatwebsite\Excel\Facades\Excel;
+use PhpOffice\PhpSpreadsheet\Cell\DataValidation;
 use PhpOffice\PhpSpreadsheet\IOFactory;
 use Tests\TestCase;
 
@@ -56,11 +57,18 @@ it('generates import templates with visible lists and dropdowns limited to the s
         ->and($hardwareLists->getCell('C2')->getValue())->toBe("{$allowedCompany->id} - {$allowedCompany->name}")
         ->and($hardwareLists->getCell('C3')->getValue())->toBeNull()
         ->and($hardwareLists->getSheetState())->toBe(\PhpOffice\PhpSpreadsheet\Worksheet\Worksheet::SHEETSTATE_HIDDEN)
-        ->and(array_filter(array_column($hardwareLists->rangeToArray('D2:D4'), 0)))->toContain("{$allowedUser->id} - {$allowedUser->surname} {$allowedUser->name} {$allowedUser->email} ({$allowedCompany->name}, {$unavailableCompany->name})")
+        ->and(array_filter(array_column($hardwareLists->rangeToArray('D2:D4'), 0)))->toContain("{$allowedUser->id} - {$allowedUser->surname} {$allowedUser->name} {$allowedUser->email} ({$allowedCompany->name} | {$unavailableCompany->name})")
         ->not->toContain("{$unavailableUser->id} - {$unavailableUser->surname} {$unavailableUser->name} {$unavailableUser->email} ({$unavailableCompany->name})")
+        ->and($hardwareSheet->getCell('S1')->getValue())->toBeNull()
         ->and($hardwareSheet->getDataValidation('M2')->getFormula1())->toBe('=UtentiHardware')
+        ->and($hardwareSheet->getDataValidation('M2')->getShowDropDown())->toBeTrue()
+        ->and($hardwareSheet->getDataValidation('M2')->getShowErrorMessage())->toBeTrue()
+        ->and($hardwareSheet->getDataValidation('M2')->getErrorStyle())->toBe(DataValidation::STYLE_INFORMATION)
+        ->and($hardwareSheet->getDataValidation('M1000')->getErrorStyle())->toBe(DataValidation::STYLE_INFORMATION)
+        ->and($hardwareSheet->getStyle('M2')->getNumberFormat()->getFormatCode())->toBe('@')
+        ->and($hardwareSheet->getDataValidation('N2')->getErrorStyle())->toBe(DataValidation::STYLE_STOP)
         ->and(array_filter(array_column($hardwareLists->rangeToArray('I2:I100'), 0)))
-        ->toContain("{$allowedUser->id} - {$allowedUser->surname} {$allowedUser->name} {$allowedUser->email} ({$allowedCompany->name}, {$unavailableCompany->name})")
+        ->toContain("{$allowedUser->id} - {$allowedUser->surname} {$allowedUser->name} {$allowedUser->email} ({$allowedCompany->name} | {$unavailableCompany->name})")
         ->not->toContain("{$supportAdmin->id} - {$supportAdmin->surname} {$supportAdmin->name} {$supportAdmin->email} ({$allowedCompany->name})");
 
     $assignationWorkbook = workbookFor(new HardwareAssignationTemplateExport($authUser));
@@ -144,22 +152,38 @@ it('creates hardware from a filled template row', function () {
     $company = Company::factory()->create();
     $hardwareType = HardwareType::query()->create(['name' => 'PC test']);
     $authUser = User::factory()->create(['is_admin' => true, 'password' => Hash::make('password')]);
+    $assignedUsers = User::factory()->count(2)->create(['password' => Hash::make('password')]);
+    foreach ($assignedUsers as $assignedUser) {
+        $assignedUser->companies()->attach($company);
+    }
+    $assignedUserIds = $assignedUsers->modelKeys();
     $serialNumber = 'TEST-'.uniqid();
+    $dropdownSerialNumber = 'TEST-'.uniqid();
     $path = templatePathFor(new HardwareTemplateExport($authUser));
     $workbook = IOFactory::load($path);
 
-    $workbook->getSheetByName('Hardware')->fromArray([
-        ['Marca test', 'Modello test', $serialNumber, $hardwareType->name, '01/01/2024', null, null, 'CESPITE-'.uniqid(), null, null, 'No', "{$company->id} - {$company->name}", null, null, 'Azienda', 'Nuovo', 'Nuovo', 'No'],
-    ], null, 'A2');
+    $dropdownUser = $workbook->getSheetByName('Tendine')->getCell('I2')->getValue();
+    $manualRow = ['Marca test', 'Modello test', $serialNumber, $hardwareType->name, '01/01/2024', null, null, 'CESPITE-'.uniqid(), null, null, 'No', "{$company->id} - {$company->name}", implode(',', $assignedUserIds), null, 'Azienda', 'Nuovo', 'Nuovo', 'No'];
+    $dropdownRow = $manualRow;
+    $dropdownRow[2] = $dropdownSerialNumber;
+    $dropdownRow[7] = 'CESPITE-'.uniqid();
+    $dropdownRow[12] = $dropdownUser;
+
+    $workbook->getSheetByName('Hardware')->fromArray([$manualRow, $dropdownRow], null, 'A2');
     IOFactory::createWriter($workbook, 'Xlsx')->save($path);
 
     Excel::import(new HardwareImport($authUser), $path);
     unlink($path);
 
-    expect(Hardware::query()->where('serial_number', $serialNumber)->first())
+    $hardware = Hardware::query()->where('serial_number', $serialNumber)->first();
+    $dropdownHardware = Hardware::query()->where('serial_number', $dropdownSerialNumber)->firstOrFail();
+
+    expect($hardware)
         ->not->toBeNull()
         ->company_id->toBe($company->id)
-        ->hardware_type_id->toBe($hardwareType->id);
+        ->hardware_type_id->toBe($hardwareType->id)
+        ->and($hardware->users()->orderBy('users.id')->get()->modelKeys())->toBe($assignedUserIds)
+        ->and($dropdownHardware->users()->get()->modelKeys())->toBe([(int) $dropdownUser]);
 });
 
 it('reports duplicate hardware and software values from trashed records during import', function () {

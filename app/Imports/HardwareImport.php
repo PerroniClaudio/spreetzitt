@@ -35,6 +35,7 @@ class HardwareImport implements ToCollection, WithMultipleSheets
     // 15 "Stato all'acquisto (testo, preso tra le opzioni nel gestionale, Se manca viene impostato su 'Nuovo')",
     // 16 "Stato (testo, preso tra le opzioni nel gestionale, Se manca viene impostato su 'Nuovo')",
     // 17 'È un accessorio (Si/No, Se manca viene impostato su No)'
+    // Il template precedente usava anche la colonna 18 per l'utente selezionato dalla tendina.
 
     protected $authUser;
 
@@ -240,11 +241,15 @@ class HardwareImport implements ToCollection, WithMultipleSheets
                     throw new \Exception('L\'utente con ID '.$responsibleUserId.' non può essere impostato come responsabile per l\'azienda indicata.');
                 }
 
-                if ($row[12] != null) {
+                $userSelection = trim((string) ($row[12] ?? ''));
+                $legacyDropdownUser = trim((string) ($row[18] ?? ''));
+
+                if ($userSelection !== '' || $legacyDropdownUser !== '') {
                     if ($companyId === null) {
                         throw new \Exception('ID Azienda mancante per l\'hardware con seriale '.$row[2]);
                     }
-                    $userIds = array_map(fn ($value) => $this->extractId($value), explode(',', $row[12]));
+                    $userValues = $userSelection !== '' ? explode(',', $userSelection) : [$legacyDropdownUser];
+                    $userIds = array_map(fn ($value) => $this->extractId($value), $userValues);
                     $usersCount = count($userIds);
                     $isCorrect = User::whereIn('id', $userIds)
                         ->whereHas('companies', fn ($query) => $query->where('companies.id', $companyId))
