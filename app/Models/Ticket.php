@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Support\RejectedCause;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Cache;
@@ -24,6 +25,7 @@ class Ticket extends Model
         'due_date',
         'type_id',
         'ticket_cause_id',
+        'billable_value_cause_id',
         'sla_take',
         'sla_solve',
         'priority',
@@ -95,6 +97,23 @@ class Ticket extends Model
     protected static function booted()
     {
         static::updating(function ($ticket) {
+            if ($ticket->isDirty('is_rejected') && $ticket->is_rejected) {
+                $ticket->ticket_cause_id ??= $ticket->getOriginal('ticket_cause_id') ?? RejectedCause::resolve(TicketCause::class)->id;
+                $ticket->billable_value_cause_id ??= $ticket->getOriginal('billable_value_cause_id') ?? RejectedCause::resolve(BillableValueCause::class)->id;
+                $ticket->is_billable ??= $ticket->getOriginal('is_billable') ?? false;
+                $ticket->is_billed = true;
+                $ticket->is_billing_validated = true;
+
+                $type = $ticket->ticketType;
+                if ($type && ! $type->is_master && ! $type->is_project && ! $ticket->actual_processing_time) {
+                    $ticket->actual_processing_time = $ticket->getOriginal('actual_processing_time')
+                        ?: max(10, (int) (ceil(($type->expected_processing_time ?? 0) / 10) * 10));
+                }
+                if ($type && $type->is_scheduling) {
+                    $ticket->is_scheduling_time_approved = true;
+                }
+            }
+
             // Se is_billing_validated viene impostato a 1, controlla is_billable
             if (
                 $ticket->isDirty('is_billing_validated') &&

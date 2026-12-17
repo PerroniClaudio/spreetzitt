@@ -1618,7 +1618,7 @@ class TicketController extends Controller
             'workMode' => 'required|string',
             'isRejected' => 'required|boolean',
             'no_user_response' => 'boolean',
-            'ticket_cause_id' => 'required|exists:ticket_causes,id',
+            'ticket_cause_id' => 'nullable|required_if:isRejected,false|exists:ticket_causes,id',
             'is_billable' => 'sometimes|nullable|boolean',
             'billable_value_cause_id' => 'sometimes|nullable|exists:billable_value_causes,id',
             'is_billed' => 'sometimes|nullable|boolean',
@@ -1668,9 +1668,14 @@ class TicketController extends Controller
         // Sia operazione strutturata che progetto non richiedono il tempo di lavorazione effettivo in chiusura, perchè si calcola sommando i collegati.
         if (! $ticketType->is_master && ! $ticketType->is_project) {
             $request->validate([
-                'actualProcessingTime' => 'required|int',
+                'actualProcessingTime' => $fields['isRejected'] ? 'nullable|integer|min:0' : 'required|integer',
             ]);
             $fields['actualProcessingTime'] = $request->actualProcessingTime;
+
+            if ($fields['isRejected'] && ! $fields['actualProcessingTime']) {
+                $fields['actualProcessingTime'] = $ticket->actual_processing_time
+                    ?: max(10, (int) (ceil(($ticketType->expected_processing_time ?? 0) / 10) * 10));
+            }
 
             if ($fields['actualProcessingTime'] <= 0 || ($fields['actualProcessingTime'] < ($ticketType->expected_processing_time ?? 0))) {
                 return response([
@@ -1719,7 +1724,7 @@ class TicketController extends Controller
                 'work_mode' => $request->workMode,
                 'is_rejected' => $request->isRejected,
                 'no_user_response' => $fields['no_user_response'] ?? false,
-                'ticket_cause_id' => $fields['ticket_cause_id'],
+                'ticket_cause_id' => $fields['ticket_cause_id'] ?? $ticket->ticket_cause_id,
                 'is_billable' => array_key_exists('is_billable', $fields) ? $fields['is_billable'] : $ticket->is_billable,
                 'billable_value_cause_id' => array_key_exists('billable_value_cause_id', $fields) ? $fields['billable_value_cause_id'] : $ticket->billable_value_cause_id,
                 'is_billed' => array_key_exists('is_billed', $fields) ? $fields['is_billed'] : $ticket->is_billed,
@@ -2162,6 +2167,12 @@ class TicketController extends Controller
         } else {
             $groups = $user->groups;
             $ticketsQuery = Ticket::with('stage')->with('invoice')->whereIn('group_id', $groups->pluck('id'));
+        }
+
+        if ($request->query('with-rejected') !== 'true') {
+            $ticketsQuery->where(function ($query) {
+                $query->where('is_rejected', false)->orWhereNull('is_rejected');
+            });
         }
 
         if (! $withSet) {

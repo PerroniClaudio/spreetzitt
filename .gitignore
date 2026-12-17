@@ -72,3 +72,5 @@ opencode.json
 # OS specific files for Docker
 .DS_Store
 Thumbs.db
+
+AGENTS.md

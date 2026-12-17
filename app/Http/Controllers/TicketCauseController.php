@@ -3,7 +3,9 @@
 namespace App\Http\Controllers;
 
 use App\Models\TicketCause;
+use App\Support\RejectedCause;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 
 class TicketCauseController extends Controller
 {
@@ -28,8 +30,12 @@ class TicketCauseController extends Controller
             return response()->json(['message' => 'Unauthorized'], 403);
         }
         $validated = $request->validate([
-            'name' => 'required|string|max:255',
+            'name' => ['required', 'string', 'max:255', Rule::unique('ticket_causes', 'name')],
         ]);
+
+        if (RejectedCause::matches($validated['name']) && RejectedCause::query(TicketCause::class)->exists()) {
+            return response()->json(['message' => 'La causa Rifiutato esiste già.'], 422);
+        }
 
         $ticketCause = TicketCause::create($validated);
 
@@ -48,8 +54,15 @@ class TicketCauseController extends Controller
             return response()->json(['message' => 'Unauthorized'], 403);
         }
         $validated = $request->validate([
-            'name' => 'required|string|max:255',
+            'name' => ['required', 'string', 'max:255', Rule::unique('ticket_causes', 'name')->ignore($ticketCause->id)],
         ]);
+
+        if (RejectedCause::matches($ticketCause->name)) {
+            return response()->json(['message' => 'La causa Rifiutato è riservata e non può essere modificata.'], 422);
+        }
+        if (RejectedCause::matches($validated['name']) && RejectedCause::query(TicketCause::class)->exists()) {
+            return response()->json(['message' => 'La causa Rifiutato esiste già.'], 422);
+        }
 
         $ticketCause->update($validated);
 
@@ -62,6 +75,10 @@ class TicketCauseController extends Controller
         if(!$authUser->is_superadmin) {
             return response()->json(['message' => 'Unauthorized'], 403);
         }
+        if (RejectedCause::matches($ticketCause->name)) {
+            return response()->json(['message' => 'La causa Rifiutato è riservata e non può essere eliminata.'], 422);
+        }
+
         $ticketCause->delete();
 
         return response()->json(['message' => 'Ticket cause soft deleted'], 200);
@@ -74,6 +91,10 @@ class TicketCauseController extends Controller
             return response()->json(['message' => 'Unauthorized'], 403);
         }
         $ticketCause = TicketCause::withTrashed()->findOrFail($id);
+        if (RejectedCause::matches($ticketCause->name)) {
+            return response()->json(['message' => 'La causa Rifiutato è riservata e non può essere eliminata.'], 422);
+        }
+
         $ticketCause->forceDelete();
 
         return response()->json(null, 204);
