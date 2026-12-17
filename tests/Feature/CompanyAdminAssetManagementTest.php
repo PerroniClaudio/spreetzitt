@@ -486,3 +486,111 @@ it('allows a company admin to view the detail of deleted hardware in their compa
     $this->getJson('/api/hardware/'.$otherHardware->id)
         ->assertForbidden();
 });
+
+it('gives support admins with both roles the full hardware list and assigned users', function () {
+    $company = Company::factory()->create();
+    $otherCompany = Company::factory()->create();
+    $admin = User::factory()->create(['is_admin' => true, 'is_company_admin' => true, 'password' => Hash::make('password')]);
+    $superadmin = User::factory()->create(['is_admin' => true, 'is_superadmin' => true, 'password' => Hash::make('password')]);
+    $companyUser = User::factory()->create(['password' => Hash::make('password')]);
+    $admin->companies()->attach($company);
+
+    $hardware = Hardware::query()->create([
+        'make' => 'Acme', 'model' => 'Notebook',
+        'serial_number' => 'DUAL-ROLE-'.uniqid(),
+        'company_asset_number' => 'DUAL-ASSET-'.uniqid(),
+        'company_id' => $company->id, 'is_exclusive_use' => false,
+        'status_at_purchase' => 'new', 'status' => 'original_condition', 'position' => 'company',
+    ]);
+    $otherHardware = Hardware::query()->create([
+        'make' => 'Acme', 'model' => 'Notebook',
+        'serial_number' => 'DUAL-ROLE-OTHER-'.uniqid(),
+        'company_asset_number' => 'DUAL-ASSET-OTHER-'.uniqid(),
+        'company_id' => $otherCompany->id, 'is_exclusive_use' => false,
+        'status_at_purchase' => 'new', 'status' => 'original_condition', 'position' => 'company',
+    ]);
+    $hardware->users()->attach([$admin->id, $superadmin->id, $companyUser->id], [
+        'created_by' => $admin->id, 'responsible_user_id' => $admin->id,
+    ]);
+    $otherHardware->delete();
+    Sanctum::actingAs($admin);
+
+    $list = collect($this->getJson('/api/hardware-list-full')->assertOk()->json('hardwareList'));
+    expect($list->pluck('id'))->toContain($hardware->id, $otherHardware->id)
+        ->and(collect($list->firstWhere('id', $hardware->id)['users'])->pluck('id'))
+        ->toContain($admin->id, $superadmin->id, $companyUser->id);
+
+    $users = collect($this->getJson('/api/hardware/'.$hardware->id)->assertOk()->json('hardware.users'))->pluck('id');
+    expect($users)->toContain($admin->id, $superadmin->id, $companyUser->id);
+
+    $companyAdmin = User::factory()->create(['is_company_admin' => true, 'password' => Hash::make('password')]);
+    $companyAdmin->companies()->attach($company);
+    Sanctum::actingAs($companyAdmin);
+    $companyList = collect($this->getJson('/api/hardware-list-full')->assertOk()->json('hardwareList'));
+    expect($companyList->pluck('id'))->toContain($hardware->id)->not->toContain($otherHardware->id)
+        ->and(collect($companyList->firstWhere('id', $hardware->id)['users'])->pluck('id'))
+        ->toContain($companyUser->id)->not->toContain($admin->id, $superadmin->id);
+    $companyUsers = collect($this->getJson('/api/hardware/'.$hardware->id)->assertOk()->json('hardware.users'))->pluck('id');
+    expect($companyUsers)->toContain($companyUser->id)->not->toContain($admin->id, $superadmin->id);
+});
+
+it('allows a support admin with both roles to select and assign an admin belonging to the hardware company', function () {
+    $company = Company::factory()->create();
+    $otherCompany = Company::factory()->create();
+    $actor = User::factory()->create(['is_admin' => true, 'is_company_admin' => true, 'password' => Hash::make('password')]);
+    $assignedAdmin = User::factory()->create(['is_admin' => true, 'is_company_admin' => true, 'password' => Hash::make('password')]);
+    $externalAdmin = User::factory()->create(['is_admin' => true, 'password' => Hash::make('password')]);
+    $disabledAdmin = User::factory()->create(['is_admin' => true, 'is_deleted' => true, 'password' => Hash::make('password')]);
+    $actor->companies()->attach($company);
+    $assignedAdmin->companies()->attach($company);
+    $externalAdmin->companies()->attach($otherCompany);
+    $disabledAdmin->companies()->attach($company);
+
+    $hardware = Hardware::query()->create([
+        'make' => 'Acme', 'model' => 'Notebook', 'serial_number' => 'ASSIGN-ADMIN-'.uniqid(),
+        'company_asset_number' => 'ASSIGN-ASSET-'.uniqid(), 'company_id' => $company->id,
+        'is_exclusive_use' => false, 'status_at_purchase' => 'new',
+        'status' => 'original_condition', 'position' => 'company',
+    ]);
+    Sanctum::actingAs($actor);
+
+    $users = collect($this->getJson('/api/companies/'.$company->id.'/allusers')->assertOk()->json('users'))->pluck('id');
+    expect($users)->toContain($actor->id, $assignedAdmin->id)
+        ->not->toContain($externalAdmin->id, $disabledAdmin->id);
+
+    $this->patchJson('/api/hardware/'.$hardware->id, [
+        'make' => $hardware->make, 'model' => $hardware->model,
+        'serial_number' => $hardware->serial_number, 'company_asset_number' => $hardware->company_asset_number,
+        'company_id' => $company->id, 'is_exclusive_use' => false,
+        'status_at_purchase' => 'new', 'status' => 'original_condition', 'position' => 'company',
+        'users' => [$assignedAdmin->id],
+    ])->assertCreated();
+    expect($hardware->fresh()->users()->pluck('users.id'))->toContain($assignedAdmin->id);
+
+    $this->patchJson('/api/hardware-users/'.$hardware->id, [
+        'company_id' => $company->id,
+        'users' => [$assignedAdmin->id],
+        'responsible_user_id' => $actor->id,
+    ])->assertOk();
+    $this->patchJson('/api/hardware-users/'.$hardware->id, [
+        'company_id' => $company->id,
+        'users' => [$externalAdmin->id],
+        'responsible_user_id' => $actor->id,
+    ])->assertBadRequest();
+
+    $this->patchJson('/api/user-hardware/'.$assignedAdmin->id, ['hardware' => []])->assertOk();
+    $this->patchJson('/api/user-hardware/'.$assignedAdmin->id, ['hardware' => [$hardware->id]])->assertOk();
+    expect($hardware->fresh()->users()->pluck('users.id'))->toContain($assignedAdmin->id);
+
+    $companyAdmin = User::factory()->create(['is_company_admin' => true, 'password' => Hash::make('password')]);
+    $companyAdmin->companies()->attach($company);
+    Sanctum::actingAs($companyAdmin);
+    $companyUsers = collect($this->getJson('/api/companies/'.$company->id.'/allusers')->assertOk()->json('users'))->pluck('id');
+    expect($companyUsers)->toContain($companyAdmin->id)->not->toContain($assignedAdmin->id);
+    $this->patchJson('/api/user-hardware/'.$assignedAdmin->id, ['hardware' => [$hardware->id]])->assertForbidden();
+    $this->patchJson('/api/hardware-users/'.$hardware->id, [
+        'company_id' => $company->id,
+        'users' => [$assignedAdmin->id],
+        'responsible_user_id' => $companyAdmin->id,
+    ])->assertBadRequest();
+});

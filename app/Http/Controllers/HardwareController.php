@@ -104,7 +104,7 @@ class HardwareController extends Controller
                 'company',
                 'users' => function ($query) use ($authUser) {
                     $query->select('users.id', 'users.name', 'users.surname', 'users.email')
-                        ->when($authUser->is_company_admin, fn ($query) => $query
+                        ->when(! $authUser->is_admin && $authUser->is_company_admin, fn ($query) => $query
                             ->where('users.is_admin', false)
                             ->where('users.is_superadmin', false));
                 },
@@ -224,7 +224,7 @@ class HardwareController extends Controller
             ], 403);
         }
 
-        if ($authUser->is_company_admin) {
+        if (! $authUser->is_admin && $authUser->is_company_admin) {
             $data['company_id'] = $authUser->selectedCompany()?->id;
 
             if (! $data['company_id']) {
@@ -234,7 +234,16 @@ class HardwareController extends Controller
             }
         }
 
-        $hardwareQuery = Hardware::withTrashed()->with(['hardwareType', 'company']);
+        $hardwareQuery = Hardware::withTrashed()->with([
+            'hardwareType',
+            'company',
+            'users' => function ($query) use ($authUser) {
+                $query->select('users.id', 'users.name', 'users.surname', 'users.email')
+                    ->when(! $authUser->is_admin && $authUser->is_company_admin, fn ($query) => $query
+                        ->where('users.is_admin', false)
+                        ->where('users.is_superadmin', false));
+            },
+        ]);
 
         if (isset($data['company_id'])) {
             $hardwareQuery->where('company_id', $data['company_id']);
@@ -302,7 +311,7 @@ class HardwareController extends Controller
             'responsible_user_id' => 'nullable|integer|exists:users,id',
         ]);
 
-        if ($authUser->is_company_admin && ! $authUser->companies()->where('companies.id', $data['company_id'] ?? null)->exists()) {
+        if (! $authUser->is_admin && $authUser->is_company_admin && ! $authUser->companies()->where('companies.id', $data['company_id'] ?? null)->exists()) {
             return response([
                 'message' => 'You can only create hardware for your company',
             ], 403);
@@ -360,7 +369,7 @@ class HardwareController extends Controller
         // Aggiungere le associazioni utenti
         if (isset($data['company_id']) && ! empty($data['users'])) {
             $isFail = User::whereIn('id', $data['users'])
-                ->when($authUser->is_company_admin, function ($query) use ($data) {
+                ->when(! $authUser->is_admin && $authUser->is_company_admin, function ($query) use ($data) {
                     $query->where(function ($query) use ($data) {
                         $query->where(function ($query) {
                             $query->where('is_admin', true)
@@ -458,7 +467,7 @@ class HardwareController extends Controller
                 'hardwareType',
                 'users' => function ($query) use ($authUser) {
                     $query->select('user_id as id', 'name', 'surname', 'email', 'is_company_admin', 'is_deleted')
-                        ->when($authUser->is_company_admin, fn ($query) => $query
+                        ->when(! $authUser->is_admin && $authUser->is_company_admin, fn ($query) => $query
                             ->where('users.is_admin', false)
                             ->where('users.is_superadmin', false));
                 },
@@ -799,7 +808,7 @@ class HardwareController extends Controller
                         $query->where('companies.id', $data['company_id']);
                     });
 
-                    if ($authUser->is_company_admin) {
+                    if (! $authUser->is_admin && $authUser->is_company_admin) {
                         $query->orWhere('is_admin', true)
                             ->orWhere('is_superadmin', true);
                     }
@@ -815,7 +824,7 @@ class HardwareController extends Controller
         if (! empty($data['responsible_user_id']) && ! User::query()
             ->whereKey($data['responsible_user_id'])
             ->where('is_company_admin', true)
-            ->when($authUser->is_company_admin, fn ($query) => $query
+            ->when(! $authUser->is_admin && $authUser->is_company_admin, fn ($query) => $query
                 ->where('is_admin', false)
                 ->where('is_superadmin', false))
             ->whereHas('companies', function ($query) use ($data) {
@@ -880,7 +889,7 @@ class HardwareController extends Controller
         }
 
         $authUser = $request->user();
-        if ($authUser->is_company_admin && ($user->is_admin || $user->is_superadmin)) {
+        if (! $authUser->is_admin && $authUser->is_company_admin && ($user->is_admin || $user->is_superadmin)) {
             return response([
                 'message' => 'You are not allowed to manage hardware for this user',
             ], 403);

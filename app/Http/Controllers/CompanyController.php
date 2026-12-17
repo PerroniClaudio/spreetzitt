@@ -278,7 +278,7 @@ class CompanyController extends Controller
         // Esclude gli utenti disabilitati e gli account di amministrazione non assegnabili.
         $users = $company->users()
             ->where('users.is_deleted', false)
-            ->when($user->is_company_admin, function ($query) {
+            ->when(! $user->is_admin && $user->is_company_admin, function ($query) {
                 $query->where('users.is_admin', false)
                     ->where('users.is_superadmin', false);
             })
