@@ -788,7 +788,11 @@ class TicketController extends Controller
             'invoice' => function ($query) {
                 $query->select('id', 'number', 'invoice_date', 'payment_stage_id');
             },
-            'files',
+            'files' => function ($query) use ($user) {
+                if (! $user->is_admin) {
+                    $query->where('is_deleted', false);
+                }
+            },
         ])->first();
 
         if ($ticket == null) {
@@ -1904,13 +1908,22 @@ class TicketController extends Controller
 
     public function files(Ticket $ticket, Request $request)
     {
-        $isAdminRequest = $request->user()['is_admin'] == 1;
+        $user = $request->user();
+        if (! $user->is_admin && ! $this->canViewTicket($user, $ticket)) {
+            return response(['message' => 'Unauthorized.'], 403);
+        }
+
+        $isAdminRequest = $user->is_admin;
 
         if ($isAdminRequest) {
             $files = TicketFile::where('ticket_id', $ticket->id)->get();
         } else {
             $files = TicketFile::where(['ticket_id' => $ticket->id, 'is_deleted' => false])->get();
         }
+
+        $files->each(function ($file) use ($user, $ticket) {
+            $file->setAttribute('can_delete', ! $file->is_deleted && $this->canDeleteTicketFile($user, $ticket, $file));
+        });
 
         return response([
             'files' => $files,
@@ -1919,6 +1932,12 @@ class TicketController extends Controller
 
     public function storeFile($id, Request $request)
     {
+        $authUser = $request->user();
+        $ticket = Ticket::findOrFail($id);
+        $selectedCompanyId = $this->getSelectedCompanyId($authUser);
+        if (! $authUser->is_admin && (! $selectedCompanyId || $selectedCompanyId != $ticket->company_id)) {
+            return response(['message' => 'Unauthorized.'], 401);
+        }
 
         if ($request->file('file') != null) {
             $file = $request->file('file');
@@ -1927,6 +1946,7 @@ class TicketController extends Controller
             $storeFile = FileUploadController::storeFile($file, FileUploadController::storagePathPrefix().'tickets/'.$id.'/', $file_name);
             $ticketFile = TicketFile::create([
                 'ticket_id' => $id,
+                'user_id' => $request->user()->id,
                 'filename' => $file->getClientOriginalName(),
                 'path' => $path,
                 'extension' => $file->getClientOriginalExtension(),
@@ -1944,7 +1964,7 @@ class TicketController extends Controller
     {
 
         $authUser = $request->user();
-        $ticket = Ticket::find($id);
+        $ticket = Ticket::findOrFail($id);
 
         $selectedCompanyId = $this->getSelectedCompanyId($authUser);
         if (! $authUser->is_admin && (! $selectedCompanyId || $selectedCompanyId != $ticket->company_id)) {
@@ -1964,6 +1984,7 @@ class TicketController extends Controller
                     $storeFile = FileUploadController::storeFile($file, FileUploadController::storagePathPrefix().'tickets/'.$id.'/', $file_name);
                     $ticketFile = TicketFile::create([
                         'ticket_id' => $id,
+                        'user_id' => $authUser->id,
                         'filename' => $file->getClientOriginalName(),
                         'path' => $path,
                         'extension' => $file->getClientOriginalExtension(),
@@ -1980,6 +2001,7 @@ class TicketController extends Controller
                 $storeFile = FileUploadController::storeFile($files, FileUploadController::storagePathPrefix().'tickets/'.$id.'/', $file_name);
                 $ticketFile = TicketFile::create([
                     'ticket_id' => $id,
+                    'user_id' => $authUser->id,
                     'filename' => $files->getClientOriginalName(),
                     'path' => $path,
                     'extension' => $files->getClientOriginalExtension(),
@@ -2002,9 +2024,13 @@ class TicketController extends Controller
         ], 400);
     }
 
-    public function generatedSignedUrlForFile($id)
+    public function generatedSignedUrlForFile($id, Request $request)
     {
-        $ticketFile = TicketFile::where('id', $id)->first();
+        $ticketFile = TicketFile::with('ticket')->findOrFail($id);
+        $user = $request->user();
+        if (! $user->is_admin && ($ticketFile->is_deleted || ! $this->canViewTicket($user, $ticketFile->ticket))) {
+            return response(['message' => 'Unauthorized.'], 403);
+        }
 
         $url = FileUploadController::generateSignedUrlForFile($ticketFile->path);
 
@@ -2017,13 +2043,11 @@ class TicketController extends Controller
     {
         $user = $request->user();
 
-        if ($user['is_admin'] != 1) {
-            return response([
-                'message' => 'Only admins can delete files.',
-            ], 401);
-        }
+        $ticketFile = TicketFile::with('ticket')->findOrFail($id);
 
-        $ticketFile = TicketFile::where('id', $id)->first();
+        if (! $this->canDeleteTicketFile($user, $ticketFile->ticket, $ticketFile)) {
+            return response(['message' => 'Unauthorized.'], 403);
+        }
 
         $success = $ticketFile->update([
             'is_deleted' => true,
@@ -2038,6 +2062,23 @@ class TicketController extends Controller
         return response([
             'message' => 'File deleted.',
         ], 200);
+    }
+
+    private function canDeleteTicketFile($user, Ticket $ticket, TicketFile $file): bool
+    {
+        if ($user->is_admin) {
+            return true;
+        }
+
+        if (! $this->canViewTicket($user, $ticket)) {
+            return false;
+        }
+
+        return ($file->user_id !== null && (int) $file->user_id === (int) $user->id)
+            || ($user->is_company_admin && $ticket->company_id !== null
+                && $file->user_id !== null
+                && $file->uploader()->where('is_admin', false)->where('is_superadmin', false)->exists()
+                && $user->companies()->where('companies.id', $ticket->company_id)->exists());
     }
 
     public function recoverFile($id, Request $request)

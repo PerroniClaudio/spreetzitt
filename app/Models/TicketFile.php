@@ -11,6 +11,7 @@ class TicketFile extends Model
 
     protected $fillable = [
         'ticket_id',
+        'user_id',
         'filename',
         'path',
         'extension',
@@ -18,6 +19,11 @@ class TicketFile extends Model
         'size',
         'is_deleted',
     ];
+
+    public function uploader()
+    {
+        return $this->belongsTo(User::class, 'user_id');
+    }
 
     public function ticket()
     {
