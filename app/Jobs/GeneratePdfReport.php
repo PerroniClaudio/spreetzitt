@@ -9,6 +9,7 @@ use App\Models\TicketReportPdfExport;
 use App\Models\TicketStage;
 use App\Models\TicketStatusUpdate;
 use App\Models\User;
+use App\Support\TicketReportOutcomes;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Exception as Exception;
 use Illuminate\Bus\Queueable;
@@ -488,11 +489,6 @@ class GeneratePdfReport implements ShouldQueue
             $closed_tickets_count = 0;
             $other_tickets_count = 0;
 
-            $wrong_type = [
-                'incident' => 0,
-                'request' => 0,
-            ];
-
             $tickets_by_billable_time = [
                 'billable' => [],
                 'unbillable' => [],
@@ -644,16 +640,6 @@ class GeneratePdfReport implements ShouldQueue
                     ->first();
 
                 $current_status = $latest_status_update->newStage?->name ?? 'Aperto';
-
-                // Form non corretto
-
-                if ($ticket['data']['is_form_correct'] == 0) {
-                    if ($ticket['data']['ticketType']['category']['is_problem'] == 1) {
-                        $wrong_type['incident']++;
-                    } else {
-                        $wrong_type['request']++;
-                    }
-                }
 
                 if ($ticket['closing_message']['date'] != '') {
                     $closed_at = \Carbon\Carbon::createFromFormat('Y-m-d H:i:s', $ticket['closing_message']['date'])->format('d/m/Y H:i');
@@ -1548,71 +1534,6 @@ class GeneratePdfReport implements ShouldQueue
 
             $tickets_sla_url = $charts_base_url.urlencode($tickets_sla_data);
 
-            // 11 - Form non corretto
-
-            $wrong_type_data = [
-                'type' => 'bar',
-                'data' => [
-                    'labels' => [
-                        'Request',
-                        'Incident',
-                    ],
-                    'datasets' => [[
-                        'label' => 'Numero di Ticket',
-                        'data' => [
-                            $wrong_type['request'],
-                            $wrong_type['incident'],
-                        ],
-                        'backgroundColor' => [$base_request_color, $base_incident_color],
-                        'maxBarThickness' => 40,
-                    ]],
-                ],
-                'options' => [
-                    'title' => ['display' => true, 'text' => 'Form non corretto'],
-                    'legend' => ['display' => false],
-                    'scales' => [
-                        'yAxes' => [
-                            [
-                                'ticks' => [
-                                    'beginAtZero' => true,
-                                    'stepSize' => 1,
-                                    'max' => 10,
-                                ],
-                            ],
-                        ],
-                    ],
-                    'plugins' => [
-                        'datalabels' => [
-                            'display' => true,
-                            'color' => 'white',
-                            'align' => 'center',
-                            'anchor' => 'center',
-                            'font' => [
-                                'weight' => 'bold',
-                            ],
-                        ],
-                    ],
-                ],
-            ];
-
-            $maxValue = max([0, ...array_values($wrong_type_data['data']['datasets'][0]['data'])]);
-            if ($maxValue < 10) {
-                // $wrong_type_data['options']['scales']['yAxes'][0]['ticks']['beginAtZero'] = true;
-                $wrong_type_data['options']['scales']['yAxes'][0]['ticks']['stepSize'] = 1;
-                $wrong_type_data['options']['scales']['yAxes'][0]['ticks']['max'] = 10;
-            } else {
-                // $wrong_type_data['options']["plugins"]["datalabels"] = [
-                //     "display" => true,
-                //     "color" => "white",
-                //     "align" => "center",
-                //     "anchor" => "center",
-                //     "font" => [
-                //         "weight" => "bold"
-                //     ]
-                // ];
-            }
-
-            $wrong_type_url = $charts_base_url.urlencode(json_encode($wrong_type_data));
 
             // 12 - Fatturabili
 
@@ -1734,6 +1655,7 @@ class GeneratePdfReport implements ShouldQueue
                 $google_url = public_path('images/ifortech-logo-dark.png');
             }
 
+            $ticketOutcomes = TicketReportOutcomes::forPeriod($tickets_data, $report->start_date, $queryTo);
             $data = [
                 'tickets' => $reduced_tickets,
                 'title' => 'Esportazione tickets',
@@ -1775,7 +1697,12 @@ class GeneratePdfReport implements ShouldQueue
                 'tickets_by_user_url' => $tickets_by_user_url,
                 'tickets_sla_url' => $tickets_sla_url,
                 'logo_url' => $google_url,
-                'wrong_type_url' => $wrong_type_url,
+                'ticketOutcomesChartUrl' => TicketReportOutcomes::chartUrl(
+                    $ticketOutcomes,
+                    $base_request_color,
+                    $base_incident_color,
+                ),
+                'closedCorrectlyOutsideChart' => $ticketOutcomes['closed_correctly'],
                 'ticket_by_billable_time_url' => $ticket_by_billable_time_url,
                 'ticket_by_unbillable_time_url' => $ticket_by_unbillable_time_url,
                 'filter' => $filter,

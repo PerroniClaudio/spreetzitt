@@ -12,9 +12,10 @@ use App\Models\TicketStage;
 use App\Models\TicketStatusUpdate;
 use App\Models\TicketType;
 use App\Models\User;
+use App\Support\TicketReportAccess;
+use App\Support\TicketReportOutcomes;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Cache;
 
 class TicketReportExportController extends Controller
 {
@@ -29,8 +30,10 @@ class TicketReportExportController extends Controller
     /**
      * Lista per company singola
      */
-    public function company(Company $company)
+    public function company(Company $company, Request $request)
     {
+        abort_unless($request->user()->is_admin, 403);
+
         $reports = TicketReportExport::where('company_id', $company->id)->where(
             'is_generated',
             true
@@ -43,8 +46,10 @@ class TicketReportExportController extends Controller
         ], 200);
     }
 
-    public function generic()
+    public function generic(Request $request)
     {
+        abort_unless($request->user()->is_admin, 403);
+
         $reports = TicketReportExport::where('optional_parameters', '!=', '[]')
             ->where('is_generated', true)
             ->orderBy('created_at', 'DESC')
@@ -75,8 +80,11 @@ class TicketReportExportController extends Controller
     public function user(Request $request)
     {
         $user = $request->user();
+        $companyId = $user->selectedCompany()?->id;
+        abort_if($companyId === null, 403);
+        TicketReportAccess::authorizeCompany($user, $companyId);
 
-        $reports = TicketReportExport::where('company_id', $user->selectedCompany()->id)
+        $reports = TicketReportExport::where('company_id', $companyId)
             ->where('is_user_generated', true)
             ->orderBy('created_at', 'DESC')
             ->get();
@@ -88,18 +96,9 @@ class TicketReportExportController extends Controller
 
     public function download(TicketReportExport $ticketReportExport, Request $request)
     {
-
         $user = $request->user();
-        if ($user['is_admin'] != 1 && $user['is_company_admin'] != 1) {
-            return response([
-                'message' => 'The user must be at least company admin.',
-            ], 401);
-        }
-        if ($user['is_admin'] != 1 && ($user['is_company_admin'] == 1 && $user->selectedCompany()->id != $ticketReportExport->company_id)) {
-            return response([
-                'message' => 'You can\'t download this report.',
-            ], 401);
-        }
+        TicketReportAccess::authorizeCompany($user, $ticketReportExport->company_id);
+        abort_unless($user->is_admin || $ticketReportExport->is_user_generated, 403);
 
         $url = $this->generatedSignedUrlForFile($ticketReportExport->file_path);
 
@@ -152,6 +151,7 @@ class TicketReportExportController extends Controller
      */
     public function export(Request $request)
     {
+        abort_unless($request->user()->is_admin, 403);
 
         $name = time().'_'.$request->company_id.'_tickets.xlsx';
 
@@ -282,16 +282,18 @@ class TicketReportExportController extends Controller
         return array_slice($colorShadesBank, 0, $number);
     }
 
-    public function exportpdf(Ticket $ticket)
+    public function exportpdf(Ticket $ticket, Request $request)
     {
+        TicketReportAccess::authorizeCompany($request->user(), $ticket->company_id);
 
         $name = time().'_'.$ticket->id.'_tickets.xlsx';
         //? Webform
 
-        $webform_data = json_decode($ticket->messages()->first()->message);
+        $webform_data = (object) json_decode($ticket->messages()->first()?->message ?? 'null');
 
-        $office = $ticket->company->offices()->where('id', $webform_data->office)->first();
-        $webform_data->office = $office ? $office->name : null;
+        if (isset($webform_data->office)) {
+            $webform_data->office = $ticket->company->offices()->find($webform_data->office)?->name;
+        }
 
         if (isset($webform_data->referer)) {
             $referer = User::find($webform_data->referer);
@@ -326,14 +328,8 @@ class TicketReportExportController extends Controller
 
         //? Chiusura
 
-        $closingMessage = '';
-
-        $closingUpdates = TicketStatusUpdate::where('ticket_id', $ticket->id)->where('type', 'closing')->get();
-        $closingUpdate = $closingUpdates->last();
-
-        if ($closingUpdate) {
-            $closingMessage = $closingUpdate->content;
-        }
+        $closingUpdate = $ticket->statusUpdates()->where('type', 'closing')->latest('created_at')->latest('id')->first();
+        $closingMessage = $closingUpdate?->content ?? '';
 
         $data = [
             'title' => $name,
@@ -357,23 +353,13 @@ class TicketReportExportController extends Controller
         return $pdf->download($name);
     }
 
-    public function exportBatch(Request $request)
+    public function exportBatch(Request $request, TicketController $tickets)
     {
-        $user = $request->user();
-        if ($user['is_admin'] != 1 && $user['is_company_admin'] != 1) {
-            return response([
-                'message' => 'The user must be an admin.',
-            ], 401);
-        }
+        // Usa gli stessi filtri e la stessa autorizzazione del report HTML, anche se la cache è scaduta.
+        $request->merge(['useCache' => true]);
+        $tickets_data = $tickets->batchReport($request)->getOriginalContent()['data'];
 
-        if ($user['is_admin'] == 1) {
-            $cacheKey = 'admin_batch_report_'.$request->company_id.'_'.$request->from.'_'.$request->to.'_'.$request->type_filter;
-        } else {
-            $cacheKey = 'user_batch_report_'.$request->company_id.'_'.$request->from.'_'.$request->to.'_'.$request->type_filter;
-        }
-
-        $company = Company::find($request->company_id);
-        $tickets_data = Cache::get($cacheKey);
+        $company = Company::findOrFail($request->company_id);
         $closedStageId = TicketStage::where('system_key', 'closed')->value('id');
 
         $tickets_by_day = [];
@@ -426,11 +412,6 @@ class TicketReportExportController extends Controller
 
         $closed_tickets_count = 0;
         $other_tickets_count = 0;
-
-        $wrong_type = [
-            'incident' => 0,
-            'request' => 0,
-        ];
 
         foreach ($tickets_data as $ticket) {
             $date = \Carbon\Carbon::createFromFormat('Y-m-d H:i:s', $ticket['data']['created_at'])->format('Y-m-d');
@@ -585,17 +566,7 @@ class TicketReportExportController extends Controller
                 ->orderBy('created_at', 'DESC')
                 ->first();
             // Alla data di fine selezionata per il report (se era ancora in gestione)
-            $current_status = TicketStage::find($latest_status_update->new_stage_id)->name ?? 'Aperto';
-
-            // Form non corretto
-
-            if ($ticket['data']['is_form_correct'] == 0) {
-                if ($ticket['data']['ticketType']['category']['is_problem'] == 1) {
-                    $wrong_type['incident']++;
-                } else {
-                    $wrong_type['request']++;
-                }
-            }
+            $current_status = TicketStage::find($latest_status_update?->new_stage_id)?->name ?? 'Aperto';
 
             if ($ticket['closing_message']['date'] != '') {
                 $closed_at = \Carbon\Carbon::createFromFormat('Y-m-d H:i:s', $ticket['closing_message']['date'])->format('d/m/Y H:i');
@@ -842,7 +813,7 @@ class TicketReportExportController extends Controller
             ],
         ];
 
-        $maxValue = max(array_values($ticket_by_category_request_bar_data['data']['datasets'][0]['data']));
+        $maxValue = max([0, ...array_values($ticket_by_category_request_bar_data['data']['datasets'][0]['data'])]);
         if ($maxValue < 5) {
             $ticket_by_category_request_bar_data['options']['scales']['xAxes'][0]['ticks']['beginAtZero'] = true;
             $ticket_by_category_request_bar_data['options']['scales']['xAxes'][0]['ticks']['stepSize'] = 1;
@@ -935,7 +906,7 @@ class TicketReportExportController extends Controller
             ],
         ];
 
-        $maxValue = max(array_values($ticket_by_type_request_bar_data['data']['datasets'][0]['data']));
+        $maxValue = max([0, ...array_values($ticket_by_type_request_bar_data['data']['datasets'][0]['data'])]);
         if ($maxValue < 5) {
             $ticket_by_type_request_bar_data['options']['scales']['xAxes'][0]['ticks']['beginAtZero'] = true;
             $ticket_by_type_request_bar_data['options']['scales']['xAxes'][0]['ticks']['stepSize'] = 1;
@@ -980,7 +951,7 @@ class TicketReportExportController extends Controller
             ],
         ];
 
-        $maxValue = max(array_values($ticket_by_source_data['data']['datasets'][0]['data']));
+        $maxValue = max([0, ...array_values($ticket_by_source_data['data']['datasets'][0]['data'])]);
         if ($maxValue < 5) {
             $ticket_by_source_data['options']['scales']['xAxes'][0]['ticks']['beginAtZero'] = true;
             $ticket_by_source_data['options']['scales']['xAxes'][0]['ticks']['stepSize'] = 1;
@@ -1201,7 +1172,7 @@ class TicketReportExportController extends Controller
             ],
         ];
 
-        $maxValue = max(array_values($tickets_by_user_data['data']['datasets'][0]['data']));
+        $maxValue = max([0, ...array_values($tickets_by_user_data['data']['datasets'][0]['data'])]);
         if ($maxValue < 5) {
             $tickets_by_user_data['options']['scales']['yAxes'][0]['ticks']['beginAtZero'] = true;
             $tickets_by_user_data['options']['scales']['yAxes'][0]['ticks']['stepSize'] = 1;
@@ -1265,54 +1236,12 @@ class TicketReportExportController extends Controller
 
         $tickets_sla_url = $charts_base_url.urlencode(json_encode($tickets_sla_data));
 
-        // 11 - Form non corretto
-
-        $wrong_type_data = [
-            'type' => 'bar',
-            'data' => [
-                'labels' => [
-                    'Request',
-                    'Incident',
-                ],
-                'datasets' => [[
-                    'label' => 'Numero di Ticket',
-                    'data' => [
-                        $wrong_type['request'],
-                        $wrong_type['incident'],
-                    ],
-                    'backgroundColor' => [$base_request_color, $base_incident_color],
-                ]],
-            ],
-            'options' => [
-                'title' => ['display' => true, 'text' => 'Form non corretto'],
-                'legend' => ['display' => false],
-
-            ],
-        ];
-
-        $maxValue = max(array_values($wrong_type_data['data']['datasets'][0]['data']));
-        if ($maxValue < 5) {
-            $wrong_type_data['options']['scales']['yAxes'][0]['ticks']['beginAtZero'] = true;
-            $wrong_type_data['options']['scales']['yAxes'][0]['ticks']['stepSize'] = 1;
-            $wrong_type_data['options']['scales']['yAxes'][0]['ticks']['max'] = 10;
-        } else {
-            $wrong_type_data['options']['plugins']['datalabels'] = [
-                'display' => true,
-                'color' => 'white',
-                'align' => 'center',
-                'anchor' => 'center',
-                'font' => [
-                    'weight' => 'bold',
-                ],
-            ];
-        }
-
-        $wrong_type_url = $charts_base_url.urlencode(json_encode($wrong_type_data));
 
         // Logo da usare
 
         $brand = $company->brands()->first();
-        $google_url = $brand->withGUrl()->logo_url;
+        $google_url = $brand?->withGUrl()->logo_url ?? public_path('images/ifortech-logo-dark.png');
+        $ticketOutcomes = TicketReportOutcomes::forPeriod($tickets_data, $request->from, $request->to);
 
         $data = [
             'tickets' => $reduced_tickets,
@@ -1339,7 +1268,12 @@ class TicketReportExportController extends Controller
             'tickets_by_user_url' => $tickets_by_user_url,
             'tickets_sla_url' => $tickets_sla_url,
             'logo_url' => $google_url,
-            'wrong_type_url' => $wrong_type_url,
+            'ticketOutcomesChartUrl' => TicketReportOutcomes::chartUrl(
+                $ticketOutcomes,
+                $base_request_color,
+                $base_incident_color,
+            ),
+            'closedCorrectlyOutsideChart' => $ticketOutcomes['closed_correctly'],
 
         ];
 
@@ -1356,6 +1290,8 @@ class TicketReportExportController extends Controller
 
     public function genericExport(Request $request)
     {
+        abort_unless($request->user()->is_admin, 403);
+
         $name = time().'_generic_export.xlsx';
         $file_path = $request->company_id ? 'exports/'.$request->company_id.'/exports/ifortech/'.$name : '';
 
@@ -1377,14 +1313,17 @@ class TicketReportExportController extends Controller
     {
 
         $user = $request->user();
+        $companyId = $user->selectedCompany()?->id;
+        abort_if($companyId === null, 403);
+        TicketReportAccess::authorizeCompany($user, $companyId);
 
         $name_file = str_replace('-', '_', $request->start_date).'_'.str_replace('-', '_', $request->end_date).str_replace('-', '_', $request->type);
         $name = time().'_'.$name_file.'.xlsx';
 
         $report = TicketReportExport::create([
-            'company_id' => $user->selectedCompany()->id,
+            'company_id' => $companyId,
             'file_name' => $name,
-            'file_path' => 'exports/'.$user->selectedCompany()->id.'/'.$name,
+            'file_path' => 'exports/'.$companyId.'/'.$name,
             'start_date' => $request->start_date,
             'end_date' => $request->end_date,
             'optional_parameters' => json_encode(['type' => $request->type]),

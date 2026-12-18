@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\Ticket;
+use App\Models\TicketLog;
 use App\Models\TicketStage;
 use App\Models\TicketStatusUpdate;
 use Carbon\CarbonImmutable;
@@ -60,6 +61,16 @@ class AdminTicketActivity
                 $query->withCount([$relation => $byAdminInPeriod]);
             }
         }
+        $parentLinkLabels = [
+            'parent_links_count' => [TicketLog::PARENT_LINK_ADDED, 'Collegamenti padre–figlio aggiunti'],
+            'parent_unlinks_count' => [TicketLog::PARENT_LINK_REMOVED, 'Collegamenti padre–figlio rimossi'],
+        ];
+        foreach ($parentLinkLabels as $count => [$type]) {
+            $query->withCount(['ticketLogs as '.$count => function (Builder $logs) use ($byAdminInPeriod, $type) {
+                $byAdminInPeriod($logs);
+                $logs->where('tickets_logs.type', $type);
+            }]);
+        }
         $tickets = $query->orderByDesc('created_at')->orderByDesc('id')->paginate($perPage)->withQueryString();
 
         // Group update types in one query for the current page; never load message bodies.
@@ -77,7 +88,7 @@ class AdminTicketActivity
             'scheduling' => 'Modifiche attività programmata',
             'project' => 'Collegamenti progetto', 'project_update' => 'Modifiche progetto',
         ];
-        $tickets->getCollection()->each(function (Ticket $ticket) use ($adminId, $endExclusive, $updates, $updateLabels) {
+        $tickets->getCollection()->each(function (Ticket $ticket) use ($adminId, $endExclusive, $updates, $updateLabels, $parentLinkLabels) {
             $reasons = [];
             if ((int) $ticket->admin_user_id === $adminId && $ticket->created_at < $endExclusive && ! $ticket->closed_before_period) {
                 $reasons[] = ['type' => 'assigned', 'label' => 'Assegnato all’admin e aperto nel periodo'];
@@ -88,13 +99,19 @@ class AdminTicketActivity
             foreach ($updates->get($ticket->id, collect()) as $update) {
                 $reasons[] = ['type' => 'update:'.$update->type, 'label' => $updateLabels[$update->type] ?? 'Altri aggiornamenti', 'count' => (int) $update->total];
             }
+            foreach ($parentLinkLabels as $count => [, $label]) {
+                if ($ticket->$count) {
+                    $reasons[] = ['type' => $count, 'label' => $label, 'count' => $ticket->$count];
+                    $ticket->ticket_logs_count -= $ticket->$count;
+                }
+            }
             foreach (['ticket_logs_count' => 'Log ticket', 'ticket_reminders_count' => 'Promemoria creati'] as $count => $label) {
                 if ($ticket->$count) {
                     $reasons[] = ['type' => $count, 'label' => $label, 'count' => $ticket->$count];
                 }
             }
             $ticket->setAttribute('inclusion_reasons', $reasons);
-            $ticket->makeHidden(['closed_before_period', 'messages_count', 'status_updates_count', 'ticket_logs_count', 'ticket_reminders_count']);
+            $ticket->makeHidden(['closed_before_period', 'messages_count', 'status_updates_count', 'ticket_logs_count', 'ticket_reminders_count', ...array_keys($parentLinkLabels)]);
         });
 
         return $tickets;

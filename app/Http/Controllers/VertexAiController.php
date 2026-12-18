@@ -30,16 +30,14 @@ class VertexAiController extends Controller
     {
         $this->projectId = config('vertex.project_id');
         $this->location = config('vertex.location');
-
-        if (! $this->projectId || ! $this->location) {
-            throw new Exception('Configurazione Vertex AI mancante. Controlla VERTEX_PROJECT_ID e VERTEX_LOCATION.');
-        }
-
-        $this->accessToken = $this->getAccessToken();
     }
 
     private function getAccessToken(): string
     {
+        if (! $this->projectId || ! $this->location) {
+            throw new Exception('Configurazione Vertex AI mancante. Controlla VERTEX_PROJECT_ID e VERTEX_LOCATION.');
+        }
+
         Log::info('Tentativo di ottenere access token Vertex AI', [
             'project_id' => $this->projectId,
             'location' => $this->location,
@@ -207,7 +205,7 @@ class VertexAiController extends Controller
         ];
 
         $response = Http::withHeaders([
-            'Authorization' => 'Bearer '.$this->accessToken,
+            'Authorization' => 'Bearer '.($this->accessToken ??= $this->getAccessToken()),
             'Content-Type' => 'application/json',
         ])->timeout(500)->post($url, $payload);
 
@@ -245,6 +243,8 @@ class VertexAiController extends Controller
     {
         $startTime = microtime(true);
         $user = $request->user();
+        abort_unless($user?->is_admin, 403);
+
         $userPrompt = '';
         $logId = null;
 
@@ -468,7 +468,9 @@ class VertexAiController extends Controller
             'tickets.project_id' => 'tickets.id (progetto padre)',
             'tickets.master_id' => 'tickets.id (ticket master)',
             'tickets.scheduling_id' => 'tickets.id (scheduling padre)',
-            'tickets.parent_ticket_id' => 'tickets.id (ticket padre)',
+            'tickets.parent_ticket_id' => 'tickets.id (ticket di origine del legame ordinario o sostitutivo)',
+            'tickets.main_id' => 'tickets.id (ticket principale per lo stesso argomento)',
+            'tickets.reopen_parent_id' => 'tickets.id (ticket precedente in una riapertura)',
 
             // TICKET TYPES
             'ticket_types.category_id' => 'ticket_type_categories.id',
@@ -572,7 +574,8 @@ class VertexAiController extends Controller
                 'id', 'user_id', 'company_id', 'status', 'stage_id', 'description', 'priority',
                 'due_date', 'created_at', 'updated_at', 'type_id', 'admin_user_id', 'group_id',
                 'assigned', 'sla_take', 'sla_solve', 'actual_processing_time',
-                'is_billable', 'source', 'is_rejected', 'parent_ticket_id', 'ticket_cause_id',
+                'is_billable', 'source', 'is_rejected', 'is_form_correct', 'ticket_cause_id',
+                'parent_ticket_id', 'parent_link_type', 'main_id', 'is_main', 'reopen_parent_id',
                 'project_id', 'master_id', 'scheduling_id', 'scheduled_duration', 'work_mode',
             ],
             'ticket_types' => [
@@ -791,6 +794,10 @@ class VertexAiController extends Controller
             - lo stato dei ticket si trova cercando nella colonna 'stage_id' della tabella 'tickets', che fa riferimento alla tabella 'ticket_stages'
             - le tipologie di ticket speciali (progetti, operazioni strutturate, attività programmate) si trovano nella tabella 'ticket_types', collegata tramite 'type_id' nella tabella 'tickets', e sono identificate dalle colonne 'is_project', 'is_master' e 'is_scheduling'
             - i collegamenti dei ticket a progetti, operazioni strutturate e attività programmate si trovano rispettivamente nelle colonne 'project_id', 'master_id' e 'scheduling_id' della tabella 'tickets'
+
+            - per i legami padre-figlio usa parent_ticket_id con parent_link_type. Un figlio ordinario ha parent_link_type = 'related'. Un figlio sostitutivo ha parent_ticket_id valorizzato e parent_link_type = 'replacement' oppure NULL per i dati storici. Un ticket con parent_ticket_id NULL non ha un ticket di origine.
+            - per contare i ticket sostituiti conta gli ID distinti dei padri dei figli sostitutivi. is_rejected indica il rifiuto del singolo ticket e is_form_correct indica la correttezza del modulo. Sono misure distinte.
+            - main_id indica un ticket principale, reopen_parent_id una riapertura. Mantienili distinti da parent_ticket_id e dalle associazioni a progetto, attività programmata o operazione strutturata.
 
             ESEMPI DI INTERPRETAZIONE:
             - \"utenti\" → SELECT id, name, email, company_id FROM users LIMIT 1000
@@ -1441,7 +1448,7 @@ class VertexAiController extends Controller
             ];
 
             $response = Http::withHeaders([
-                'Authorization' => 'Bearer '.$this->accessToken,
+                'Authorization' => 'Bearer '.($this->accessToken ??= $this->getAccessToken()),
                 'Content-Type' => 'application/json',
             ])->post($endpoint, $requestBody);
 

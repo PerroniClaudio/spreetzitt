@@ -775,16 +775,8 @@
                 </tr>
 
                 <tr>
-                    <td style="background-color: #fff;border-radius: 8px; padding: 4px">
-                        @php
-                            $imgData = !empty($wrong_type_url) ? @file_get_contents($wrong_type_url) : false;
-                        @endphp
-                        @if ($imgData !== false)
-                            <img src="data:image/png;base64,{{ base64_encode($imgData) }}"
-                                style="width: 100%; height: auto;">
-                        @else
-                            <span>Immagine non disponibile</span>
-                        @endif
+                    <td colspan="2" style="background-color: #fff; border-radius: 8px; padding: 4px;">
+                        @include('pdf.ticket-outcome-indicators')
                     </td>
                 </tr>
 

@@ -2,6 +2,7 @@
 
 use App\Jobs\SendCloseTicketEmail;
 use App\Jobs\SendOpenTicketEmail;
+use App\Models\Brand;
 use App\Models\Company;
 use App\Models\Ticket;
 use App\Models\TicketCause;
@@ -10,9 +11,11 @@ use App\Models\TicketStage;
 use App\Models\TicketType;
 use App\Models\TicketTypeCategory;
 use App\Models\User;
+use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
@@ -254,4 +257,174 @@ it('requires support privileges and only returns visible linked tickets', functi
     $this->getJson("/api/ticket/{$this->parent->id}")->assertOk()
         ->assertJsonCount(0, 'ticket.linked_children')
         ->assertJsonPath('ticket.can_manage_linked_tickets', false);
+});
+
+it('uses the same closing payload in single and batch reports and returns typed links to support', function () {
+    TicketMessage::create([
+        'ticket_id' => $this->parent->id,
+        'user_id' => $this->admin->id,
+        'message' => '{"description":"Apertura"}',
+    ]);
+
+    $childId = $this->postJson('/api/ticket', $this->opening + [
+        'linked_ticket_action' => 'close',
+        'linked_ticket_closure' => $this->closure,
+    ])->assertCreated()->json('ticket.id');
+    $message = $this->closure['message']."\n\nTicket collegato: #".$childId;
+    $report = $this->getJson("/api/ticket/{$this->parent->id}/report")->assertOk()
+        ->assertJsonPath('closing_messages', $message)
+        ->assertJsonPath('closing_message.message', $message)
+        ->assertJsonPath('ticket_links.children.0', ['id' => $childId, 'type' => Ticket::PARENT_RELATED]);
+
+    $filters = http_build_query([
+        'company_id' => $this->company->id,
+        'from' => now()->subDay()->toDateString(),
+        'to' => now()->toDateString(),
+        'type_filter' => 'all',
+    ]);
+    $batch = $this->getJson("/api/ticket-report/batch?{$filters}")->assertOk();
+    $parentRow = collect($batch->json('data'))->firstWhere('data.id', $this->parent->id);
+    expect($parentRow['closing_message'])->toBe($report->json('closing_message'));
+});
+
+it('builds a batch PDF without a prior preview and preserves the ticket link and closing text', function () {
+    $this->type->category->update(['is_problem' => true, 'is_request' => false]);
+    Brand::findOrFail($this->type->brand_id)->update(['logo_url' => null]);
+    TicketMessage::create([
+        'ticket_id' => $this->parent->id,
+        'user_id' => $this->admin->id,
+        'message' => '{"description":"Apertura"}',
+    ]);
+    $childId = $this->postJson('/api/ticket', $this->opening + [
+        'linked_ticket_action' => 'close',
+        'linked_ticket_closure' => array_replace($this->closure, ['isRejected' => true]),
+    ])->assertCreated()->json('ticket.id');
+
+    Pdf::shouldReceive('setOptions')->once();
+    Pdf::shouldReceive('loadView')->once()->withArgs(function (string $view, array $data) use ($childId) {
+        $row = collect($data['tickets'])->firstWhere('id', $this->parent->id);
+
+        parse_str(parse_url($data['ticketOutcomesChartUrl'], PHP_URL_QUERY), $params);
+        $chart = json_decode($params['c'], true, flags: JSON_THROW_ON_ERROR);
+
+        return $view === 'pdf.exportbatch'
+            && $chart['type'] === 'horizontalBar'
+            && $chart['data']['labels'] === ['Rifiutati', 'Sostituiti', 'Form non corretto']
+            && array_column($chart['data']['datasets'], 'label') === ['Request', 'Incident']
+            && array_column($chart['data']['datasets'], 'data') === [[0, 0, 0], [1, 1, 0]]
+            && $chart['options']['scales']['xAxes'][0]['stacked'] === true
+            && $chart['options']['scales']['yAxes'][0]['stacked'] === true
+            && $data['closedCorrectlyOutsideChart'] === 0
+            && str_contains($row['closing_message']['message'], '#'.$childId)
+            && str_ends_with($row['ticket_frontend_url'], '/support/user/ticket/'.$this->parent->id);
+    })->andReturnSelf();
+    Pdf::shouldReceive('download')->once()->andReturn(response('PDF di test'));
+
+    $this->get('/api/ticket-report/pdf/batch?'.http_build_query([
+        'company_id' => $this->company->id,
+        'from' => now()->subDay()->toDateString(),
+        'to' => now()->toDateString(),
+        'type_filter' => 'all',
+    ]))->assertOk()->assertSee('PDF di test');
+});
+
+it('allows company admins to read their own reports and denies reports for other companies', function () {
+    $companyAdmin = User::factory()->create([
+        'is_admin' => false,
+        'is_company_admin' => true,
+        'password' => Hash::make('password'),
+    ]);
+    $companyAdmin->companies()->attach($this->company->id);
+    $external = Ticket::create(array_replace($this->ticketData, ['company_id' => Company::factory()->create()->id]));
+    Sanctum::actingAs($companyAdmin);
+
+    $this->getJson("/api/ticket/{$this->parent->id}/report")->assertOk()->assertJsonPath('ticket_links', null);
+    $this->getJson("/api/ticket/{$external->id}/report")->assertForbidden();
+    Http::fake();
+    $this->postJson('/api/vertex-ai/generate-report', ['prompt' => 'Riepilogo dei ticket'])->assertForbidden();
+    Http::assertNothingSent();
+    $this->getJson("/api/ticket-report/pdf/{$external->id}")->assertForbidden();
+    $this->getJson('/api/ticket-report/batch?'.http_build_query([
+        'company_id' => $external->company_id,
+        'from' => now()->subDay()->toDateString(),
+        'to' => now()->toDateString(),
+        'type_filter' => 'all',
+        'useCache' => 1,
+    ]))->assertForbidden();
+    $this->getJson('/api/ticket-report/pdf/batch?'.http_build_query([
+        'company_id' => $external->company_id,
+        'from' => now()->subDay()->toDateString(),
+        'to' => now()->toDateString(),
+        'type_filter' => 'all',
+    ]))->assertForbidden();
+});
+
+it('records each ordinary link change once and shows the actions on both tickets in admin activity', function () {
+    $child = Ticket::create($this->ticketData);
+    $url = "/api/ticket/{$this->parent->id}/linked-children";
+
+    $this->postJson($url, ['child_id' => $child->id])->assertNoContent();
+    $this->postJson($url, ['child_id' => $child->id])->assertNoContent();
+    $this->deleteJson("{$url}/{$child->id}")->assertNoContent();
+
+    $logs = $this->parent->ticketLogs()->get()->keyBy('type');
+    expect($logs)->toHaveCount(2);
+    foreach ($logs as $log) {
+        expect((bool) $log->show_to_user)->toBeFalse()
+            ->and($log->tickets()->pluck('tickets.id')->all())->toEqualCanonicalizing([$this->parent->id, $child->id]);
+    }
+
+    $date = now()->toDateString();
+    $activity = $this->getJson("/api/ticket-admin-activity?start_date={$date}&end_date={$date}")->assertOk();
+    $rows = collect($activity->json('tickets.data'))->keyBy('id');
+    foreach ([$this->parent->id, $child->id] as $id) {
+        expect(array_column($rows[$id]['inclusion_reasons'], 'count', 'type'))->toBe([
+            'parent_links_count' => 1,
+            'parent_unlinks_count' => 1,
+        ]);
+    }
+});
+
+it('counts rejections, replacements and incorrect forms by Request and Incident in the same period', function () {
+    $relatedParent = Ticket::create($this->ticketData);
+    $closedOutside = Ticket::create($this->ticketData);
+    $lateReplacementParent = Ticket::create($this->ticketData);
+    $ordinaryRejected = Ticket::create($this->ticketData);
+    $wrongFormOnly = Ticket::create($this->ticketData);
+    foreach ([
+        [$this->parent, null, '2026-03-10 12:00:00'],
+        [$this->parent, Ticket::PARENT_REPLACEMENT, '2026-03-12 12:00:00'],
+        [$relatedParent, Ticket::PARENT_RELATED, '2026-03-10 12:00:00'],
+        [$closedOutside, Ticket::PARENT_REPLACEMENT, '2026-03-09 12:00:00'],
+        [$lateReplacementParent, Ticket::PARENT_REPLACEMENT, '2026-04-15 12:00:00'],
+    ] as [$parent, $kind, $createdAt]) {
+        $child = Ticket::create($this->ticketData + [
+            'parent_ticket_id' => $parent->id,
+            'parent_link_type' => $kind,
+        ]);
+        $child->forceFill(['created_at' => $createdAt])->save();
+    }
+
+    $row = fn (Ticket $ticket, string $closedAt, bool $isRejected, bool $isIncident = false, ?bool $isFormCorrect = true) => [
+        'data' => [
+            'id' => $ticket->id,
+            'is_rejected' => $isRejected,
+            'is_form_correct' => $isFormCorrect,
+            'ticketType' => ['category' => ['is_problem' => $isIncident]],
+        ],
+        'closing_message' => ['date' => $closedAt],
+    ];
+
+    expect(\App\Support\TicketReportOutcomes::forPeriod([
+        $row($this->parent, '2026-03-10 12:00:00', true, true, false),
+        $row($relatedParent, '2026-03-10 12:00:00', false),
+        $row($closedOutside, '2026-02-28 23:59:59', true, false, false),
+        $row($lateReplacementParent, '2026-03-31 23:59:59', true),
+        $row($ordinaryRejected, '2026-03-31 12:00:00', true, false, null),
+        $row($wrongFormOnly, '2026-03-31 12:00:00', false, false, false),
+    ], '2026-03-01', '2026-03-31'))->toBe([
+        'request' => ['rejected' => 2, 'replaced' => 0, 'incorrect_form' => 1],
+        'incident' => ['rejected' => 1, 'replaced' => 1, 'incorrect_form' => 1],
+        'closed_correctly' => 1,
+    ]);
 });

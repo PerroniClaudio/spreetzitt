@@ -11,6 +11,10 @@ class TicketLog extends Model
 {
     use HasFactory;
 
+    public const PARENT_LINK_ADDED = 'parent_link_added';
+
+    public const PARENT_LINK_REMOVED = 'parent_link_removed';
+
     /**
      * The table associated with the model.
      */

@@ -50,7 +50,9 @@ beforeEach(function () {
         Schema::create($name, function (Blueprint $table) use ($name) {
             $table->id();
             $table->integer('user_id');
-            if ($name !== 'tickets_logs') {
+            if ($name === 'tickets_logs') {
+                $table->string('type')->nullable();
+            } else {
                 $table->integer('ticket_id');
             }
             if ($name === 'ticket_status_updates') {

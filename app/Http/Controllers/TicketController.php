@@ -23,6 +23,7 @@ use App\Models\TicketStage;
 use App\Models\TicketStatusUpdate;
 use App\Models\TicketType;
 use App\Models\User;
+use App\Support\TicketReportAccess;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\Request;
@@ -373,6 +374,10 @@ class TicketController extends Controller
                     $domustartTicket->save();
                 }
 
+                if ($parent) {
+                    $this->logParentLinkChange($parent, $ticket, $user, TicketLog::PARENT_LINK_ADDED);
+                }
+
                 if ($parent && $linkAction === null) {
                     $parentOldStageId = $parent->stage_id;
                     $parent->update([
@@ -535,6 +540,7 @@ class TicketController extends Controller
                 'parent_link_type' => Ticket::PARENT_RELATED,
             ]);
 
+            $this->logParentLinkChange($parent, $child, $user, TicketLog::PARENT_LINK_ADDED);
             $this->invalidateLinkedTicketsAfterCommit($parent, $child);
         }, attempts: 3);
 
@@ -558,6 +564,7 @@ class TicketController extends Controller
                 'parent_link_type' => null,
             ]);
 
+            $this->logParentLinkChange($parent, $child, $user, TicketLog::PARENT_LINK_REMOVED);
             $this->invalidateLinkedTicketsAfterCommit($parent, $child);
         }, attempts: 3);
 
@@ -593,6 +600,21 @@ class TicketController extends Controller
                     ->find($ancestor->parent_ticket_id, ['id', 'parent_ticket_id'])
                 : null;
         }
+    }
+
+    private function logParentLinkChange(Ticket $parent, Ticket $child, User $user, string $type): void
+    {
+        $content = $type === TicketLog::PARENT_LINK_REMOVED
+            ? "Ticket #{$child->id} scollegato dal ticket di origine #{$parent->id}."
+            : "Ticket #{$child->id} collegato al ticket di origine #{$parent->id}.";
+
+        $log = TicketLog::create([
+            'user_id' => $user->id,
+            'content' => $content,
+            'type' => $type,
+            'show_to_user' => false,
+        ]);
+        $log->tickets()->attach([$parent->id, $child->id]);
     }
 
     private function invalidateLinkedTicketsAfterCommit(Ticket $parent, Ticket $child): void
@@ -3802,17 +3824,11 @@ class TicketController extends Controller
     public function report(Ticket $ticket, Request $request)
     {
         $user = $request->user();
-        $selectedCompanyId = $this->getSelectedCompanyId($user);
+        TicketReportAccess::authorizeCompany($user, $ticket->company_id);
 
-        if ($user['is_admin'] != 1 &&
-            ($user['is_company_admin'] != 1 || ! $selectedCompanyId || $ticket->company_id != $selectedCompanyId)) {
-            return response([
-                'message' => 'The user must be an admin.',
-            ], 401);
-        }
         //? Webform
 
-        $webform_data = json_decode($ticket->messages()->first()->message);
+        $webform_data = (object) json_decode($ticket->messages()->first()?->message ?? 'null');
 
         if (isset($webform_data->office)) {
             $companyForOffice = $ticket->company;
@@ -3894,14 +3910,7 @@ class TicketController extends Controller
 
         //? Chiusura
 
-        $closingMessage = '';
-
-        $closingUpdates = TicketStatusUpdate::where('ticket_id', $ticket->id)->where('type', 'closing')->get();
-        $closingUpdate = $closingUpdates->last();
-
-        if ($closingUpdate) {
-            $closingMessage = $closingUpdate->content;
-        }
+        $closingMessage = $this->reportClosingMessage($ticket);
 
         $ticket->ticket_type = $ticket->ticketType ?? null;
 
@@ -3931,20 +3940,23 @@ class TicketController extends Controller
             'data' => $ticket,
             'webform_data' => $webform_data,
             'status_updates' => $avanzamento,
-            'closing_messages' => $closingMessage,
+            'closing_messages' => $closingMessage['message'],
+            'closing_message' => $closingMessage,
+            'ticket_links' => $user->is_admin ? $this->visibleParentLinks($ticket, $user) : null,
             'isadmin' => $user['is_admin'],
         ], 200);
     }
 
     public function batchReport(Request $request)
     {
-
         $user = $request->user();
-        if ($user['is_admin'] != 1 && $user['is_company_admin'] != 1) {
-            return response([
-                'message' => 'The user must be an admin.',
-            ], 401);
-        }
+        $request->validate([
+            'company_id' => 'required|integer|min:1',
+            'from' => 'required|date_format:Y-m-d',
+            'to' => 'required|date_format:Y-m-d|after_or_equal:from',
+            'type_filter' => 'nullable|in:all,request,incident',
+        ]);
+        TicketReportAccess::authorizeCompany($user, (int) $request->company_id);
 
         if ($request->useCache) {
             if ($user['is_admin'] == 1) {
@@ -3977,7 +3989,7 @@ class TicketController extends Controller
             })
             ->get();
 
-        $filter = $request->type_filter;
+        $filter = $request->type_filter ?? 'all';
 
         $tickets_data = [];
 
@@ -4075,15 +4087,6 @@ class TicketController extends Controller
 
                 //? Chiusura
 
-                $closingMessage = '';
-
-                $closingUpdates = TicketStatusUpdate::where('ticket_id', $ticket->id)->where('type', 'closing')->get();
-                $closingUpdate = $closingUpdates->last();
-
-                if ($closingUpdate) {
-                    $closingMessage = $closingUpdate->content;
-                }
-
                 $ticket->ticket_type = $ticket->ticketType ?? null;
 
                 // Nasconde i dati per gli admin se l'utente non è admin
@@ -4105,10 +4108,7 @@ class TicketController extends Controller
                     'data' => $ticket,
                     'webform_data' => $webform_data,
                     'status_updates' => $avanzamento,
-                    'closing_message' => [
-                        'message' => $closingMessage,
-                        'date' => $closingUpdate ? $closingUpdate->created_at : null,
-                    ],
+                    'closing_message' => $this->reportClosingMessage($ticket),
 
                 ];
             }
@@ -4573,24 +4573,11 @@ class TicketController extends Controller
      */
     private function addVirtualFields(Ticket $ticket, User $user): void
     {
-        $children = $ticket->children()->orderBy('id')->get()
-            ->filter(fn (Ticket $child) => $this->canViewTicket($user, $child));
-        $ticket->linked_children = $children->map(fn (Ticket $child) => [
-            'id' => $child->id,
-            'type' => $child->parent_link_type ?? Ticket::PARENT_REPLACEMENT,
-        ])->values();
-        $ticket->child_ticket_id = $children->first(
-            fn (Ticket $child) => $child->parent_link_type !== Ticket::PARENT_RELATED
-        )?->id;
-
-        $parent = $ticket->parent;
-        if ($parent && $this->canViewTicket($user, $parent)) {
-            $ticket->parent_link_type ??= Ticket::PARENT_REPLACEMENT;
-        } else {
-            $ticket->parent_ticket_id = null;
-            $ticket->parent_link_type = null;
-        }
-        $ticket->unsetRelation('parent');
+        $links = $this->visibleParentLinks($ticket, $user);
+        $ticket->linked_children = $links['children'];
+        $ticket->child_ticket_id = $links['children']->firstWhere('type', Ticket::PARENT_REPLACEMENT)['id'] ?? null;
+        $ticket->parent_ticket_id = $links['parent']['id'] ?? null;
+        $ticket->parent_link_type = $links['parent']['type'] ?? null;
 
         $reopenChild = $ticket->reopenedChild()->first();
         $ticket->reopen_child_ticket_id = $reopenChild && $this->canViewTicket($user, $reopenChild) ? $reopenChild->id : null;
@@ -4601,6 +4588,37 @@ class TicketController extends Controller
         $ticket->can_notify_data_owner = $user->is_admin
             && filter_var($ticket->company?->data_owner_email, FILTER_VALIDATE_EMAIL) !== false;
         $ticket->can_manage_linked_tickets = $user->is_admin && $this->canViewTicket($user, $ticket);
+    }
+
+    private function visibleParentLinks(Ticket $ticket, User $user): array
+    {
+        $children = $ticket->children()->orderBy('id')->get()
+            ->filter(fn (Ticket $child) => $this->canViewTicket($user, $child))
+            ->map(fn (Ticket $child) => [
+                'id' => $child->id,
+                'type' => $child->parent_link_type ?? Ticket::PARENT_REPLACEMENT,
+            ])->values();
+
+        $parent = $ticket->parent;
+        $ticket->unsetRelation('parent');
+
+        return [
+            'parent' => $parent && $this->canViewTicket($user, $parent) ? [
+                'id' => $parent->id,
+                'type' => $ticket->parent_link_type ?? Ticket::PARENT_REPLACEMENT,
+            ] : null,
+            'children' => $children,
+        ];
+    }
+
+    private function reportClosingMessage(Ticket $ticket): array
+    {
+        $update = $ticket->statusUpdates()->where('type', 'closing')->latest('created_at')->latest('id')->first();
+
+        return [
+            'message' => $update?->content ?? '',
+            'date' => $update?->created_at,
+        ];
     }
 
     private function canReopenTicket(Ticket $ticket, int $closedStageId, ?TicketStatusUpdate $closingUpdate = null, bool $lock = false): bool

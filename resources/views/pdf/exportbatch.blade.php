@@ -185,13 +185,9 @@
                 </tr>
 
                 <tr>
-                    <td style="background-color: #fff;border-radius: 8px; padding: 4px">
-                        <img src="data:image/png;base64,{{ base64_encode(file_get_contents($wrong_type_url)) }}"
-                            style="width: 100%; height: auto;">
+                    <td colspan="2" style="background-color: #fff; border-radius: 8px; padding: 4px;">
+                        @include('pdf.ticket-outcome-indicators')
                     </td>
-
-
-
                 </tr>
             </table>
         </div>
