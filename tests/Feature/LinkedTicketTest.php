@@ -20,7 +20,7 @@ use Tests\TestCase;
 uses(TestCase::class, DatabaseTransactions::class);
 
 beforeEach(function () {
-    config(['app.linked_ticket_actions' => true, 'scout.driver' => 'null']);
+    config(['scout.driver' => 'null']);
     Queue::fake();
     $this->admin = User::factory()->create(['is_admin' => true, 'is_superadmin' => true, 'password' => Hash::make('password')]);
     $this->company = Company::factory()->create();
@@ -157,9 +157,7 @@ it('rolls back closure and linking when creation fails after the parent was clos
     Queue::assertNothingPushed();
 });
 
-it('preserves the legacy behavior during the rollout and blocks the new writes while disabled', function () {
-    config(['app.linked_ticket_actions' => false]);
-    $this->postJson('/api/ticket', $this->opening + ['linked_ticket_action' => 'leave_open'])->assertNotFound();
+it('preserves the legacy replacement request alongside the new actions', function () {
     $legacy = $this->postJson('/api/ticket', $this->opening)->assertCreated()->json('ticket');
 
     expect($legacy['parent_link_type'])->toBeNull()
@@ -168,7 +166,7 @@ it('preserves the legacy behavior during the rollout and blocks the new writes w
     $this->getJson("/api/ticket/{$this->parent->id}")->assertOk()
         ->assertJsonPath('ticket.child_ticket_id', $legacy['id'])
         ->assertJsonPath('ticket.linked_children.0.type', Ticket::PARENT_REPLACEMENT)
-        ->assertJsonPath('ticket.can_manage_linked_tickets', false);
+        ->assertJsonPath('ticket.can_manage_linked_tickets', true);
 });
 
 it('links an existing ticket once, rejects cycles and keeps the child on parent deletion', function () {
@@ -253,5 +251,7 @@ it('requires support privileges and only returns visible linked tickets', functi
     $this->postJson("/api/ticket/{$this->parent->id}/linked-children", ['child_id' => $child->id])->assertForbidden();
     $this->getJson("/api/ticket/{$this->parent->id}/linked-children/{$child->id}/preview")->assertForbidden();
     $this->deleteJson("/api/ticket/{$this->parent->id}/linked-children/{$child->id}")->assertForbidden();
-    $this->getJson("/api/ticket/{$this->parent->id}")->assertOk()->assertJsonCount(0, 'ticket.linked_children');
+    $this->getJson("/api/ticket/{$this->parent->id}")->assertOk()
+        ->assertJsonCount(0, 'ticket.linked_children')
+        ->assertJsonPath('ticket.can_manage_linked_tickets', false);
 });

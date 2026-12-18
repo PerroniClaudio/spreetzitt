@@ -251,7 +251,6 @@ class TicketController extends Controller
         $linkAction = $fields['linked_ticket_action'] ?? null;
         $parentId = $fields['parent_ticket_id'] ?? null;
         $reopenParentId = $fields['reopen_parent_ticket_id'] ?? null;
-        abort_if($linkAction !== null && ! config('app.linked_ticket_actions'), 404);
         abort_if($linkAction !== null && ! $parentId, 422, 'Specificare il ticket di origine.');
         abort_if($parentId && ! $user->is_admin, 403);
 
@@ -567,7 +566,6 @@ class TicketController extends Controller
 
     private function linkedTicketManager(Ticket $ticket, Request $request): User
     {
-        abort_unless(config('app.linked_ticket_actions'), 404);
         $user = $request->user();
         abort_unless($user->is_admin && $this->canViewTicket($user, $ticket), 403);
 
@@ -4602,8 +4600,7 @@ class TicketController extends Controller
         $ticket->can_reopen = $this->canReopenTicket($ticket, $closedStageId, $closingUpdate);
         $ticket->can_notify_data_owner = $user->is_admin
             && filter_var($ticket->company?->data_owner_email, FILTER_VALIDATE_EMAIL) !== false;
-        $ticket->can_manage_linked_tickets = config('app.linked_ticket_actions')
-            && $user->is_admin && $this->canViewTicket($user, $ticket);
+        $ticket->can_manage_linked_tickets = $user->is_admin && $this->canViewTicket($user, $ticket);
     }
 
     private function canReopenTicket(Ticket $ticket, int $closedStageId, ?TicketStatusUpdate $closingUpdate = null, bool $lock = false): bool

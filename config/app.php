@@ -19,8 +19,6 @@ return [
     'name' => env('APP_NAME', 'Supporto'),
     'tenant' => env('TENANT', 'Supporto'),
 
-    'linked_ticket_actions' => env('LINKED_TICKET_ACTIONS', false),
-
     /*
     |--------------------------------------------------------------------------
     | Application Environment

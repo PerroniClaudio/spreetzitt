@@ -410,10 +410,10 @@ tail -f storage/logs/laravel.log
 
 ### Rilascio dei collegamenti padre–figlio
 
-1. Con `LINKED_TICKET_ACTIONS=false`, eseguire il backup e rilevare il numero di ticket e le coppie `(id, parent_ticket_id)` con padre valorizzato. Esaminare eventuali padri con più sostituzioni storiche, cicli e legami tra aziende diverse.
-2. Applicare la migrazione `2026_12_17_000002_extend_ticket_parent_links` prima di distribuire il backend e il frontend aggiornati. Su MySQL l'operazione modifica la tabella `tickets`. Usare lo staging per misurare la durata e i lock su dati rappresentativi.
-3. Prima dell'attivazione, ricontrollare le coppie storiche e la regola `ON DELETE SET NULL` del vincolo `tickets_parent_ticket_keep_children_fk`. Verificare che il vecchio comando mostri e crei ancora le sostituzioni. In staging provare il nuovo flusso con il flag attivo, incluse chiusura normale, rifiuto, associazione di un ticket esistente, riapertura, errori di validazione e conservazione dei figli alla cancellazione del padre.
-4. Impostare `LINKED_TICKET_ACTIONS=true` sul backend e rigenerare la cache di configurazione dove è in uso. Per sospendere la funzione, ripristinare `false` e mantenere il backend compatibile e la migrazione. I collegamenti nuovi restano leggibili. La migrazione impedisce il rollback dello schema se esistono legami già classificati.
+1. Prima della migrazione, eseguire il backup e rilevare il numero di ticket e le coppie `(id, parent_ticket_id)` con padre valorizzato. Esaminare eventuali padri con più sostituzioni storiche, cicli e legami tra aziende diverse.
+2. Provare in staging la migrazione `2026_12_17_000002_extend_ticket_parent_links` e il nuovo flusso, incluse chiusura normale, rifiuto, associazione e rimozione dei legami ordinari, riapertura e conservazione dei figli alla cancellazione del padre. Su MySQL l'operazione modifica la tabella `tickets`. Misurare durata e lock su dati rappresentativi.
+3. Applicare la migrazione sul database di destinazione prima di distribuire il backend e il frontend aggiornati. Ricontrollare le coppie storiche e la regola `ON DELETE SET NULL` del vincolo `tickets_parent_ticket_keep_children_fk`.
+4. Distribuire il backend aggiornato e poi il frontend. Verificare che i legami storici siano ancora leggibili e che il comando **Collega ticket** sia disponibile al supporto autorizzato. Dopo la creazione di legami classificati, mantenere la migrazione e una versione del backend che li sappia leggere anche in caso di rollback applicativo.
 
 ### Ottimizzazioni Produzione
 
