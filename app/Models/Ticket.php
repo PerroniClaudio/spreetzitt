@@ -12,6 +12,10 @@ class Ticket extends Model
 {
     use HasFactory, Searchable;
 
+    public const PARENT_RELATED = 'related';
+
+    public const PARENT_REPLACEMENT = 'replacement';
+
     protected $fillable = [
         'company_id',
         'user_id',
@@ -39,6 +43,7 @@ class Ticket extends Model
         'source',
         'is_rejected',
         'parent_ticket_id',
+        'parent_link_type',
         'is_billable',
         'is_billed',
         'missing_invoice_note',
@@ -429,12 +434,17 @@ class Ticket extends Model
         return $this->belongsTo(Ticket::class, 'parent_ticket_id');
     }
 
-    // public function children() {
-    //     return $this->hasMany(Ticket::class, 'parent_ticket_id');
-    // }
+    public function children()
+    {
+        return $this->hasMany(Ticket::class, 'parent_ticket_id');
+    }
 
-    // Dato che c'è già parent (e child/children non c'è ma sarebbe il suo corrispettivo),
-    // per il collegamento tra ticket on site e ticket normali uso master (operazione strutturata) e slave (collegato ad operazione strutturata) (un ticket on site può avere da 0 a n ticket normali a lui collegati e questi due vengono trattati diversamente nel report).
+    public function replacementTickets()
+    {
+        return $this->children()->where(function ($query) {
+            $query->whereNull('parent_link_type')->orWhere('parent_link_type', self::PARENT_REPLACEMENT);
+        });
+    }
     public function master()
     {
         return $this->belongsTo(Ticket::class, 'master_id');

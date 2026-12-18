@@ -7,6 +7,7 @@ use App\Jobs\SendCloseTicketEmail;
 use App\Jobs\SendGroupWarningEmail;
 use App\Jobs\SendOpenTicketEmail;
 use App\Jobs\SendUpdateEmail;
+use App\Models\Company;
 use App\Models\Domustart\DomustartTicket;
 use App\Models\Group;
 use App\Models\Hardware;
@@ -23,11 +24,15 @@ use App\Models\TicketStatusUpdate;
 use App\Models\TicketType;
 use App\Models\User;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache; // Otherwise no redis connection :)
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 use Laravel\Pennant\Feature;
 use Maatwebsite\Excel\Facades\Excel;
 
@@ -225,148 +230,160 @@ class TicketController extends Controller
 
         $user = $request->user();
 
+        if (is_string($request->input('linked_ticket_closure'))) {
+            $request->merge(['linked_ticket_closure' => json_decode($request->input('linked_ticket_closure'), true)]);
+        }
+
         $fields = $request->validate([
             'description' => 'required|string',
             'type_id' => 'required|int',
             'referer_it' => 'required|int',
             'is_open_mail_blocked' => 'sometimes|boolean',
+            'parent_ticket_id' => 'nullable|integer|prohibits:reopen_parent_ticket_id',
+            'reopen_parent_ticket_id' => 'nullable|integer',
+            'linked_ticket_action' => 'sometimes|required|in:leave_open,close',
+            'linked_ticket_closure' => 'required_if:linked_ticket_action,close|prohibited_unless:linked_ticket_action,close|array',
         ]);
 
         $isOpenMailBlocked = (bool) ($fields['is_open_mail_blocked'] ?? false);
         abort_if($isOpenMailBlocked && ! $user->is_superadmin, 403);
 
-        $newTicketStageId = TicketStage::where('system_key', 'new')->value('id');
-        $closedTicketStageId = TicketStage::where('system_key', 'closed')->value('id');
-
-        DB::beginTransaction();
+        $linkAction = $fields['linked_ticket_action'] ?? null;
+        $parentId = $fields['parent_ticket_id'] ?? null;
+        $reopenParentId = $fields['reopen_parent_ticket_id'] ?? null;
+        abort_if($linkAction !== null && ! config('app.linked_ticket_actions'), 404);
+        abort_if($linkAction !== null && ! $parentId, 422, 'Specificare il ticket di origine.');
+        abort_if($parentId && ! $user->is_admin, 403);
 
         try {
-            $ticketType = TicketType::find($fields['type_id']);
-            $group = $ticketType->groups->first();
-            $groupId = $group ? $group->id : null;
+            $ticket = DB::transaction(function () use ($request, $fields, $user, $isOpenMailBlocked, $linkAction, $parentId, $reopenParentId) {
+                $newTicketStageId = TicketStage::where('system_key', 'new')->value('id');
+                $closedTicketStageId = TicketStage::where('system_key', 'closed')->value('id');
+                $ticketType = TicketType::findOrFail($fields['type_id']);
+                $groupId = $ticketType->groups->first()?->id;
+                $companyId = $request->input('company') && $user->is_admin
+                    ? $request->input('company')
+                    : $ticketType->company_id;
 
-            if (! $ticketType) {
-                return response([
-                    'message' => 'Ticket type not found',
-                ], 404);
-            }
-
-            // Controllo per attività programmata
-            if ($ticketType->is_scheduling == 1) {
-                if (! $user->can_open_scheduling) {
-                    return response([
-                        'message' => 'Non si hanno i permessi per aprire un ticket di tipo attività programmata',
-                    ], 403);
+                // Controllo per attività programmata
+                if ($ticketType->is_scheduling == 1) {
+                    if (! $user->can_open_scheduling) {
+                        abort(403, 'Non si hanno i permessi per aprire un ticket di tipo attività programmata');
+                    }
+                    if (! $request->scheduledDuration) {
+                        abort(400, 'La durata pianificata è obbligatoria per questo tipo di ticket');
+                    }
                 }
-                if (! $request->scheduledDuration) {
-                    return response([
-                        'message' => 'La durata pianificata è obbligatoria per questo tipo di ticket',
-                    ], 400);
+
+                // Controlli per operazione strutturata
+                $slaveTicketsRequest = collect();
+                if ($ticketType->is_master == 1) {
+
+                    $slaveTypes = $ticketType->slaveTypes();
+
+                    $decodedSlaveTickets = $request->slaveTickets ? json_decode($request->slaveTickets, true) : [];
+                    $slaveTicketsRequest = collect($decodedSlaveTickets);
+
+                    if (
+                        ! isset($request->slaveTickets) ||
+                        ($slaveTypes->wherePivot('is_required', 1)->pluck('ticket_types.id')->diff($slaveTicketsRequest->pluck('type_id'))->count() > 0)
+                    ) {
+                        abort(400, 'Dati mancanti o incompleti per i ticket collegati. '
+                            .$slaveTypes->wherePivot('is_required', 1)->pluck('id')->diff($slaveTicketsRequest->pluck('type_id'))->count()
+                            .' di '.$slaveTypes->wherePivot('is_required', 1)->count());
+                    }
                 }
-            }
 
-            // Controlli per operazione strutturata
-            $slaveTicketsRequest = collect();
-            if ($ticketType->is_master == 1) {
-
-                $slaveTypes = $ticketType->slaveTypes();
-
-                $decodedSlaveTickets = $request->slaveTickets ? json_decode($request->slaveTickets, true) : [];
-                $slaveTicketsRequest = collect($decodedSlaveTickets);
-
-                if (
-                    ! isset($request->slaveTickets) ||
-                    ($slaveTypes->wherePivot('is_required', 1)->pluck('ticket_types.id')->diff($slaveTicketsRequest->pluck('type_id'))->count() > 0)
-                ) {
-                    return response([
-                        'message' => 'Dati mancanti o incompleti per i ticket collegati. '
-                        .$slaveTypes->wherePivot('is_required', 1)->pluck('id')->diff($slaveTicketsRequest->pluck('type_id'))->count()
-                        .' di '.$slaveTypes->wherePivot('is_required', 1)->count(),
-                    ], 400);
+                // Controlli per progetto
+                if ($ticketType->is_project == 1) {
+                    if (! $user->can_open_project) {
+                        abort(403, 'Non si hanno i permessi per aprire un ticket di tipo progetto');
+                    }
+                    if (! $request->projectExpectedDuration || ! $request->projectName || ! $request->projectStartDate || ! $request->projectEndDate) {
+                        abort(400, 'Nome e durata pianificata sono obbligatori per questo tipo di ticket');
+                    }
                 }
-            }
 
-            // Controlli per progetto
-            if ($ticketType->is_project == 1) {
-                if (! $user->can_open_project) {
-                    return response([
-                        'message' => 'Non si hanno i permessi per aprire un ticket di tipo progetto',
-                    ], 403);
+                // Admin o con ticketType.company_id tra le sue aziende
+                $selectedCompanyId = $this->getSelectedCompanyId($user);
+                if (! $user->is_admin && (! $selectedCompanyId || $selectedCompanyId != $ticketType->company_id)) {
+                    abort(401, 'Unauthorized');
                 }
-                if (! $request->projectExpectedDuration || ! $request->projectName || ! $request->projectStartDate || ! $request->projectEndDate) {
-                    return response([
-                        'message' => 'Nome e durata pianificata sono obbligatori per questo tipo di ticket',
-                    ], 400);
-                }
-            }
 
-            // Admin o con ticketType.company_id tra le sue aziende
-            $selectedCompanyId = $this->getSelectedCompanyId($user);
-            if (! $user->is_admin && (! $selectedCompanyId || $selectedCompanyId != $ticketType->company_id)) {
-                return response([
-                    'message' => 'Unauthorized',
-                ], 401);
-            }
+                $parent = null;
+                $closure = null;
+                $replacement = false;
+                if ($parentId) {
+                    if ($linkAction !== null) {
+                        Company::lockForUpdate()->findOrFail($companyId);
+                    }
+                    $parent = Ticket::lockForUpdate()->findOrFail($parentId);
+                    abort_unless($this->canViewTicket($user, $parent), 403);
+                    abort_if($linkAction !== null && (int) $companyId !== (int) $parent->company_id, 422, 'I ticket devono appartenere alla stessa azienda.');
+                    abort_if($linkAction !== 'leave_open' && $parent->stage_id == $closedTicketStageId, 409, 'Il ticket di origine è già chiuso.');
 
-            $ticket = Ticket::create([
-                'description' => $fields['description'],
-                'type_id' => $fields['type_id'],
-                'group_id' => $groupId,
-                'user_id' => $user->id,
-                'status' => '0', // per il momento lo lasciamo perchè non ha un valore di default. Poi questo campo verrà eliminato.
-                'stage_id' => $newTicketStageId,
-                'company_id' => isset($request['company']) && $user['is_admin'] == 1 ? $request['company'] : $ticketType->company_id,
-                'file' => null,
-                'duration' => 0,
-                'sla_take' => $ticketType['default_sla_take'],
-                'sla_solve' => $ticketType['default_sla_solve'],
-                'priority' => $ticketType['default_priority'],
-                'unread_mess_for_adm' => $user['is_admin'] == 1 ? 0 : 1,
-                'unread_mess_for_usr' => $user['is_admin'] == 1 ? 1 : 0,
-                'source' => $user['is_admin'] == 1 ? ($request->source ?? null) : 'platform',
-                'is_billable' => $ticketType['expected_is_billable'],
-                'referer_it_id' => $request->referer_it ?? null,
-                'referer_id' => $request->referer ?? null,
-                'is_open_mail_blocked' => $isOpenMailBlocked,
-                'scheduled_duration' => $request->scheduledDuration ?? null,
-                'project_expected_duration' => $request->projectExpectedDuration ?? null,
-                'project_name' => $request->projectName ?? null,
-                'project_start' => $request->projectStartDate ?? null,
-                'project_end' => $request->projectEndDate ?? null,
-            ]);
-
-            if (Feature::for(config('app.tenant'))->active('ticket.show_visibility_fields')) {
-                $domustartTicket = DomustartTicket::firstOrNew(['id' => $ticket->id]);
-                $domustartTicket->is_visible_all_users = $request->is_visible_all_users ? 1 : 0;
-                $domustartTicket->is_visible_admin = $request->is_visible_admin ? 1 : 0;
-                $domustartTicket->save();
-            }
-
-            if ($request->parent_ticket_id) {
-                $parentTicket = Ticket::find($request->parent_ticket_id);
-                if ($parentTicket) {
-                    // Se il padre ha già un figlio non può averne un altro.
-                    if (Ticket::where('parent_ticket_id', $parentTicket->id)->exists()) {
-                        return response([
-                            'message' => 'Il ticket padre ha già un figlio. Impossibile associarne altri.',
-                        ], 400);
+                    if ($linkAction === 'close') {
+                        $closure = $this->validateClosure($parent, $fields['linked_ticket_closure'], $closedTicketStageId, $user, withLinkedTicket: true);
                     }
 
-                    $ticket->parent_ticket_id = $parentTicket->id;
-                    $ticket->save();
+                    $replacement = $linkAction === null || (bool) ($closure['isRejected'] ?? false);
+                    abort_if($replacement && $parent->replacementTickets()->lockForUpdate()->first(['id']), 409, 'Il ticket di origine ha già un sostitutivo.');
+                }
 
-                    // Salva lo stato del ticket prima di modificarlo
-                    $parentOldStageId = $parentTicket->stage_id;
+                $reopenParent = null;
+                if ($reopenParentId) {
+                    $reopenParent = Ticket::lockForUpdate()->findOrFail($reopenParentId);
+                    abort_unless($this->canViewTicket($user, $reopenParent), 403);
+                    abort_unless($this->canReopenTicket($reopenParent, $closedTicketStageId, lock: true), 409, 'Il ticket non può essere riaperto.');
+                }
 
-                    // Chiude il ticket padre, segnala che il ticket procede in quello nuovo
-                    $parentTicket->stage_id = $closedTicketStageId;
-                    $parentTicket->is_rejected = 1;
-                    $parentTicket->is_form_correct = 0;
+                $ticket = Ticket::create([
+                    'description' => $fields['description'],
+                    'type_id' => $fields['type_id'],
+                    'group_id' => $groupId,
+                    'user_id' => $user->id,
+                    'status' => '0', // per il momento lo lasciamo perchè non ha un valore di default. Poi questo campo verrà eliminato.
+                    'stage_id' => $newTicketStageId,
+                    'company_id' => $companyId,
+                    'parent_ticket_id' => $parent?->id,
+                    'parent_link_type' => $linkAction === null ? null : ($replacement ? Ticket::PARENT_REPLACEMENT : Ticket::PARENT_RELATED),
+                    'reopen_parent_id' => $reopenParent?->id,
+                    'file' => null,
+                    'duration' => 0,
+                    'sla_take' => $ticketType['default_sla_take'],
+                    'sla_solve' => $ticketType['default_sla_solve'],
+                    'priority' => $ticketType['default_priority'],
+                    'unread_mess_for_adm' => $user['is_admin'] == 1 ? 0 : 1,
+                    'unread_mess_for_usr' => $user['is_admin'] == 1 ? 1 : 0,
+                    'source' => $user['is_admin'] == 1 ? ($request->source ?? null) : 'platform',
+                    'is_billable' => $ticketType['expected_is_billable'],
+                    'referer_it_id' => $request->referer_it ?? null,
+                    'referer_id' => $request->referer ?? null,
+                    'is_open_mail_blocked' => $isOpenMailBlocked,
+                    'scheduled_duration' => $request->scheduledDuration ?? null,
+                    'project_expected_duration' => $request->projectExpectedDuration ?? null,
+                    'project_name' => $request->projectName ?? null,
+                    'project_start' => $request->projectStartDate ?? null,
+                    'project_end' => $request->projectEndDate ?? null,
+                ]);
 
-                    $parentTicket->save();
+                if (Feature::for(config('app.tenant'))->active('ticket.show_visibility_fields')) {
+                    $domustartTicket = DomustartTicket::firstOrNew(['id' => $ticket->id]);
+                    $domustartTicket->is_visible_all_users = $request->is_visible_all_users ? 1 : 0;
+                    $domustartTicket->is_visible_admin = $request->is_visible_admin ? 1 : 0;
+                    $domustartTicket->save();
+                }
+
+                if ($parent && $linkAction === null) {
+                    $parentOldStageId = $parent->stage_id;
+                    $parent->update([
+                        'stage_id' => $closedTicketStageId,
+                        'is_rejected' => true,
+                        'is_form_correct' => false,
+                    ]);
 
                     TicketStatusUpdate::create([
-                        'ticket_id' => $parentTicket->id,
+                        'ticket_id' => $parent->id,
                         'user_id' => $user->id,
                         'old_stage_id' => $parentOldStageId,
                         'new_stage_id' => $closedTicketStageId,
@@ -377,148 +394,215 @@ class TicketController extends Controller
                     TicketStatusUpdate::create([
                         'ticket_id' => $ticket->id,
                         'user_id' => $user->id,
-                        'content' => 'Questo ticket è stato aperto come continuazione del ticket: '.$parentTicket->id,
+                        'content' => 'Questo ticket è stato aperto come continuazione del ticket: '.$parent->id,
                         'type' => 'note',
                     ]);
+                } elseif ($closure !== null) {
+                    $ticketNumber = '#'.$ticket->id;
+                    $message = str_replace('{{nuovo_ticket}}', $ticketNumber, $closure['message'], $replacements);
+                    $closure['message'] = $replacements > 0
+                        ? $message
+                        : rtrim($message)."\n\nTicket collegato: ".$ticketNumber;
 
-                    // Invalida la cache per chi ha creato il ticket e per i referenti.
-
-                    $parentTicket->invalidateCache();
+                    $this->applyClosure($parent, $closure, $closedTicketStageId, $user);
                 }
-            }
 
-            // Richiesta di riapertura ticket. Tutti possono riaprire un ticket, entro 7 giorni dalla chiusura.
-            if ($request->reopen_parent_ticket_id) {
-                $reopenedTicket = Ticket::find($request->reopen_parent_ticket_id);
-                if ($reopenedTicket) {
-                    if ($reopenedTicket->stage_id != $closedTicketStageId) {
-                        return response([
-                            'message' => 'Il ticket non è chiuso. Impossibile riaprirlo.',
-                        ], 400);
-                    }
-                    // Se il ticket con l'id da inserire in reopen_parent_id è già stato riaperto, non può essere riaperto di nuovo (si dovrebbe riaprire quello successivo).
-                    $existingChildTicket = Ticket::where('reopen_parent_id', $reopenedTicket->id)->first();
-                    if ($existingChildTicket) {
-                        return response([
-                            'message' => 'Il ticket è già stato riaperto. Impossibile riaprirlo nuovamente. Provare col ticket '.$existingChildTicket->id,
-                        ], 400);
-                    }
-
-                    // Se il ticket è stato chiuso e sono passati più di 7 giorni dalla chiusura, non può essere riaperto.
-                    $can_reopen = false;
-                    $closingUpdate = $reopenedTicket->statusUpdates()
-                        ->where('type', 'closing')
-                        ->orderBy('created_at', 'desc')
-                        ->first();
-                    if ($closingUpdate) {
-                        $can_reopen = (time() - strtotime($closingUpdate->created_at)) < (7 * 24 * 60 * 60);
-                    }
-                    if (! $can_reopen) {
-                        return response([
-                            'message' => 'Il ticket è stato chiuso da più di 7 giorni. Impossibile riaprirlo.',
-                        ], 400);
-                    }
-
-                    $ticket->reopen_parent_id = $reopenedTicket->id;
-                    $ticket->save();
-
+                if ($reopenParent) {
                     TicketStatusUpdate::create([
                         'ticket_id' => $ticket->id,
                         'user_id' => $user->id,
-                        'content' => 'Questo ticket è stato aperto come riapertura del ticket: '.$reopenedTicket->id,
+                        'content' => 'Questo ticket è stato aperto come riapertura del ticket: '.$reopenParent->id,
                         'type' => 'note',
                     ]);
-
-                    // Invalida la cache per chi ha creato il ticket e per i referenti.
-                    // Anche se non ci sono modifiche al modello la invalidiamo perchè nella risposta potremmo inserire dati sulla riapertura.
-                    $reopenedTicket->invalidateCache();
                 }
-            }
 
-            if ($request->file('file') != null) {
-                $file = $request->file('file');
-                $file_name = time().'_'.$file->getClientOriginalName();
-                $storeFile = FileUploadController::storeFile($file, FileUploadController::storagePathPrefix().$ticket->id.'/', $file_name);
-                $ticket->update([
-                    'file' => $file_name,
+                if ($request->file('file') != null) {
+                    $file = $request->file('file');
+                    $file_name = time().'_'.$file->getClientOriginalName();
+                    $storeFile = FileUploadController::storeFile($file, FileUploadController::storagePathPrefix().$ticket->id.'/', $file_name);
+                    $ticket->update([
+                        'file' => $file_name,
+                    ]);
+                }
+
+                TicketMessage::create([
+                    'ticket_id' => $ticket->id,
+                    'user_id' => $user->id,
+                    'message' => json_encode($request['messageData']),
+                    // 'is_read' => 1
                 ]);
-            }
 
-            TicketMessage::create([
-                'ticket_id' => $ticket->id,
-                'user_id' => $user->id,
-                'message' => json_encode($request['messageData']),
-                // 'is_read' => 1
-            ]);
+                TicketMessage::create([
+                    'ticket_id' => $ticket->id,
+                    'user_id' => $user->id,
+                    'message' => $fields['description'],
+                    // 'is_read' => 0
+                ]);
 
-            TicketMessage::create([
-                'ticket_id' => $ticket->id,
-                'user_id' => $user->id,
-                'message' => $fields['description'],
-                // 'is_read' => 0
-            ]);
-
-            // Associazioni ticket-hardware
-            $hardwareFields = $ticketType->typeHardwareFormField();
-            $addedHardware = [];
-            foreach ($hardwareFields as $field) {
-                if (isset($request['messageData'][$field->field_label])) {
-                    $hardwareIds = $request['messageData'][$field->field_label];
-                    foreach ($hardwareIds as $id) {
-                        $hardware = Hardware::find($id);
-                        if (! $hardware) {
-                            throw new \Exception('Hardware con id '.$id.' non trovato.');
-                        }
-                        $ticket->hardware()->syncWithoutDetaching($id);
-                        if (! in_array($id, $addedHardware)) {
-                            $addedHardware[] = $id;
+                // Associazioni ticket-hardware
+                $hardwareFields = $ticketType->typeHardwareFormField();
+                $addedHardware = [];
+                foreach ($hardwareFields as $field) {
+                    if (isset($request['messageData'][$field->field_label])) {
+                        $hardwareIds = $request['messageData'][$field->field_label];
+                        foreach ($hardwareIds as $id) {
+                            $hardware = Hardware::find($id);
+                            if (! $hardware) {
+                                throw new \Exception('Hardware con id '.$id.' non trovato.');
+                            }
+                            $ticket->hardware()->syncWithoutDetaching($id);
+                            if (! in_array($id, $addedHardware)) {
+                                $addedHardware[] = $id;
+                            }
                         }
                     }
                 }
+                HardwareAuditLog::create([
+                    'modified_by' => $user->id,
+                    'log_subject' => 'hardware_ticket',
+                    'log_type' => 'create',
+                    'new_data' => json_encode([
+                        'ticket_id' => $ticket->id,
+                        'hardware_ids' => $addedHardware,
+                    ]),
+                ]);
+
+                $additionalInformationsForSlaveTickets = array_filter([
+                    'office' => $request['messageData']['office'] ?? null,
+                    'referer' => $request['referer'] ?? null,
+                    'referer_it' => $request['referer_it'] ?? null,
+                ], function ($value) {
+                    return $value !== null;
+                });
+
+                foreach ($slaveTicketsRequest as $slaveTicketToStore) {
+                    $this->storeSlaveTickets($slaveTicketToStore, $ticket, $additionalInformationsForSlaveTickets);
+                }
+
+                DB::afterCommit(function () use ($ticket, $user, $parent, $reopenParent) {
+                    rescue(fn () => $parent?->invalidateCache());
+                    rescue(fn () => $reopenParent?->invalidateCache());
+                    rescue(fn () => $this->clearUserCache($user));
+                    rescue(fn () => dispatch(new SendOpenTicketEmail($ticket, $ticket->brandUrl())));
+                });
+
+                return $ticket;
+            });
+        } catch (ValidationException | HttpExceptionInterface | ModelNotFoundException $e) {
+            throw $e;
+        } catch (\Exception $e) {
+            report($e);
+
+            return response(['message' => 'Errore durante la creazione del ticket.'], 500);
+        }
+
+        return response(['ticket' => $ticket], 201);
+    }
+
+    public function previewExistingChild(Ticket $ticket, Ticket $child, Request $request)
+    {
+        $user = $this->linkedTicketManager($ticket, $request);
+        $this->validateExistingChildLink($ticket, $child, $user);
+        abort_if($child->parent_ticket_id === $ticket->id, 409, 'Il ticket è già collegato.');
+
+        $child->load('ticketType.category');
+
+        return response()->json(['ticket' => [
+            'id' => $child->id,
+            'category' => $child->ticketType?->category?->name,
+            'type' => $child->ticketType?->name,
+            'description' => $child->description,
+        ]]);
+    }
+
+    public function linkExistingChild(Ticket $ticket, Request $request)
+    {
+        $user = $this->linkedTicketManager($ticket, $request);
+        $fields = $request->validate(['child_id' => 'required|integer|min:1']);
+
+        DB::transaction(function () use ($ticket, $fields, $user) {
+            // Le modifiche tra ticket esistenti della stessa azienda sono serializzate per evitare cicli concorrenti.
+            Company::lockForUpdate()->findOrFail($ticket->company_id);
+            $parent = Ticket::lockForUpdate()->findOrFail($ticket->id);
+            $child = Ticket::lockForUpdate()->findOrFail($fields['child_id']);
+            $this->validateExistingChildLink($parent, $child, $user, lock: true);
+
+            if ($child->parent_ticket_id === $parent->id) {
+                return;
             }
-            HardwareAuditLog::create([
-                'modified_by' => $user->id,
-                'log_subject' => 'hardware_ticket',
-                'log_type' => 'create',
-                'new_data' => json_encode([
-                    'ticket_id' => $ticket->id,
-                    'hardware_ids' => $addedHardware,
-                ]),
+
+            $child->update([
+                'parent_ticket_id' => $parent->id,
+                'parent_link_type' => Ticket::PARENT_RELATED,
             ]);
 
-            $additionalInformationsForSlaveTickets = array_filter([
-                'office' => $request['messageData']['office'] ?? null,
-                'referer' => $request['referer'] ?? null,
-                'referer_it' => $request['referer_it'] ?? null,
-            ], function ($value) {
-                return $value !== null;
-            });
+            $this->invalidateLinkedTicketsAfterCommit($parent, $child);
+        }, attempts: 3);
 
-            foreach ($slaveTicketsRequest as $slaveTicketToStore) {
-                $this->storeSlaveTickets($slaveTicketToStore, $ticket, $additionalInformationsForSlaveTickets);
-            }
+        return response()->noContent();
+    }
 
-            DB::commit();
+    public function unlinkExistingChild(Ticket $ticket, Ticket $child, Request $request)
+    {
+        $user = $this->linkedTicketManager($ticket, $request);
 
-            cache()->forget('user_'.$user->id.'_tickets');
-            cache()->forget('user_'.$user->id.'_tickets_with_closed');
+        DB::transaction(function () use ($ticket, $child, $user) {
+            Company::lockForUpdate()->findOrFail($ticket->company_id);
+            $parent = Ticket::lockForUpdate()->findOrFail($ticket->id);
+            $child = Ticket::lockForUpdate()->findOrFail($child->id);
+            abort_unless($this->canViewTicket($user, $parent) && $this->canViewTicket($user, $child), 403);
+            abort_unless($child->parent_ticket_id === $parent->id, 404, 'Collegamento non trovato.');
+            abort_unless($child->parent_link_type === Ticket::PARENT_RELATED, 409, 'Il collegamento con un ticket sostitutivo non può essere rimosso.');
 
-            $brand_url = $ticket->brandUrl();
+            $child->update([
+                'parent_ticket_id' => null,
+                'parent_link_type' => null,
+            ]);
 
-            dispatch(new SendOpenTicketEmail($ticket, $brand_url));
+            $this->invalidateLinkedTicketsAfterCommit($parent, $child);
+        }, attempts: 3);
 
-            return response([
-                'ticket' => $ticket,
-            ], 201);
-        } catch (\Exception $e) {
-            DB::rollBack();
+        return response()->noContent();
+    }
 
-            Log::error('Errore durante la creazione del ticket. Request: '.json_encode($request).' - Errore: '.$e->getMessage());
+    private function linkedTicketManager(Ticket $ticket, Request $request): User
+    {
+        abort_unless(config('app.linked_ticket_actions'), 404);
+        $user = $request->user();
+        abort_unless($user->is_admin && $this->canViewTicket($user, $ticket), 403);
 
-            return response([
-                'message' => 'Errore durante la creazione del ticket: '.$e->getMessage(),
-            ], 500);
+        return $user;
+    }
+
+    private function validateExistingChildLink(Ticket $parent, Ticket $child, User $user, bool $lock = false): void
+    {
+        abort_unless($this->canViewTicket($user, $parent) && $this->canViewTicket($user, $child), 403);
+        abort_if($parent->id === $child->id, 422, 'Un ticket non può essere collegato a se stesso.');
+        abort_if($parent->company_id !== $child->company_id, 422, 'I ticket devono appartenere alla stessa azienda.');
+
+        if ($child->parent_ticket_id === $parent->id) {
+            return;
         }
+        abort_if($child->parent_ticket_id !== null, 409, 'Il ticket ha già un ticket di origine.');
+
+        $visited = [$child->id => true];
+        $ancestor = $parent;
+        while ($ancestor) {
+            abort_if(isset($visited[$ancestor->id]), 409, 'Il collegamento creerebbe un ciclo.');
+            $visited[$ancestor->id] = true;
+            $ancestor = $ancestor->parent_ticket_id
+                ? Ticket::query()->when($lock, fn ($query) => $query->lockForUpdate())
+                    ->find($ancestor->parent_ticket_id, ['id', 'parent_ticket_id'])
+                : null;
+        }
+    }
+
+    private function invalidateLinkedTicketsAfterCommit(Ticket $parent, Ticket $child): void
+    {
+        DB::afterCommit(function () use ($parent, $child) {
+            rescue(fn () => $parent->invalidateCache());
+            rescue(fn () => $child->invalidateCache());
+        });
     }
 
     private function storeSlaveTickets($slaveTicketToStore, $masterTicket, $additionalInformationsForSlaveTickets)
@@ -774,7 +858,7 @@ class TicketController extends Controller
                 $query->with('hardwareType');
             },
             'company' => function ($query) {
-                $query->select('id', 'name', 'logo_url');
+                $query->select('id', 'name', 'logo_url', 'data_owner_email');
             },
             'user' => function ($query) {
                 $query->select('id', 'name', 'surname', 'email', 'is_admin');
@@ -809,7 +893,8 @@ class TicketController extends Controller
         // 3. Applica trasformazioni per il frontend
         $this->maskSupportUserIfNeeded($user, $ticket);
         $this->markMessagesAsRead($user, $ticket);
-        $this->addVirtualFields($ticket);
+        $this->addVirtualFields($ticket, $user);
+        $ticket->company?->makeHidden('data_owner_email');
 
         // Aggiungere alla fine i dati che servono solo nella risposta e non vanno salvati nel DB
         if ($ticket->ticketType->is_master == 1) {
@@ -1612,32 +1697,44 @@ class TicketController extends Controller
 
     public function closeTicket(Ticket $ticket, Request $request)
     {
-        // Non è prevista l'associazione del ticket a un'operazione strutturata, in nessun momento successivo all'apertura della stessa.
-        $fields = $request->validate([
+        $user = $request->user();
+        abort_unless($user->is_admin, 401, 'Only admins can close tickets.');
+
+        $ticket = DB::transaction(function () use ($ticket, $request, $user) {
+            $ticket = Ticket::lockForUpdate()->findOrFail($ticket->id);
+            $closedStageId = TicketStage::where('system_key', 'closed')->value('id');
+            abort_if($ticket->stage_id == $closedStageId, 409, 'Il ticket è già chiuso.');
+
+            $fields = $this->validateClosure($ticket, $request->all(), $closedStageId, $user);
+            $this->applyClosure($ticket, $fields, $closedStageId, $user);
+
+            return $ticket;
+        });
+
+        return response(['ticket' => $ticket], 200);
+    }
+
+    private function validateClosure(Ticket $ticket, array $data, int $closedTicketStageId, User $authUser, bool $withLinkedTicket = false): array
+    {
+        $fields = Validator::make($data, [
             'message' => 'required|string',
             'workMode' => 'required|string',
             'isRejected' => 'required|boolean',
+            'mark_form_incorrect' => $withLinkedTicket ? 'sometimes|boolean' : 'exclude',
             'no_user_response' => 'boolean',
+            'sendMail' => 'sometimes|boolean',
+            'sendToDataOwner' => 'sometimes|boolean',
             'ticket_cause_id' => 'nullable|required_if:isRejected,false|exists:ticket_causes,id',
             'is_billable' => 'sometimes|nullable|boolean',
             'billable_value_cause_id' => 'sometimes|nullable|exists:billable_value_causes,id',
             'is_billed' => 'sometimes|nullable|boolean',
             'invoice_id' => 'sometimes|nullable|exists:invoices,id',
             'missing_invoice_note' => 'sometimes|nullable|string|max:255',
-        ]);
-
-        $authUser = $request->user();
-        if (! $authUser->is_admin) {
-            return response([
-                'message' => 'Only admins can close tickets.',
-            ], 401);
-        }
+        ])->validate();
 
         $superadminOnlyFields = ['is_billed', 'invoice_id', 'missing_invoice_note'];
         if (! $authUser->is_superadmin && array_intersect($superadminOnlyFields, array_keys($fields))) {
-            return response([
-                'message' => 'Only superadmins can update billing status, invoice and missing invoice note.',
-            ], 403);
+            abort(403, 'Only superadmins can update billing status, invoice and missing invoice note.');
         }
 
         if (
@@ -1645,12 +1742,8 @@ class TicketController extends Controller
             && $ticket->is_billing_validated
             && $fields['is_billable'] != $ticket->is_billable
         ) {
-            return response([
-                'message' => 'La fatturabilità del ticket è già stata validata. Non può essere modificata.',
-            ], 400);
+            abort(400, 'La fatturabilità del ticket è già stata validata. Non può essere modificata.');
         }
-
-        $closedTicketStageId = TicketStage::where('system_key', 'closed')->value('id');
 
         $ticketType = $ticket->ticketType;
 
@@ -1659,18 +1752,16 @@ class TicketController extends Controller
             // Controlla se ci sono ticket slave non ancora chiusi
             $hasOpenSlaveTickets = $ticket->slaves()->where('stage_id', '!=', $closedTicketStageId)->exists();
             if ($hasOpenSlaveTickets) {
-                return response([
-                    'message' => 'Non è possibile chiudere un\'operazione strutturata con ticket collegati ancora aperti.',
-                ], 400);
+                abort(400, 'Non è possibile chiudere un\'operazione strutturata con ticket collegati ancora aperti.');
             }
         }
 
         // Sia operazione strutturata che progetto non richiedono il tempo di lavorazione effettivo in chiusura, perchè si calcola sommando i collegati.
         if (! $ticketType->is_master && ! $ticketType->is_project) {
-            $request->validate([
+            Validator::make($data, [
                 'actualProcessingTime' => $fields['isRejected'] ? 'nullable|integer|min:0' : 'required|integer',
-            ]);
-            $fields['actualProcessingTime'] = $request->actualProcessingTime;
+            ])->validate();
+            $fields['actualProcessingTime'] = $data['actualProcessingTime'] ?? null;
 
             if ($fields['isRejected'] && ! $fields['actualProcessingTime']) {
                 $fields['actualProcessingTime'] = $ticket->actual_processing_time
@@ -1678,104 +1769,88 @@ class TicketController extends Controller
             }
 
             if ($fields['actualProcessingTime'] <= 0 || ($fields['actualProcessingTime'] < ($ticketType->expected_processing_time ?? 0))) {
-                return response([
-                    'message' => 'Actual processing time must be set and greater than or equal to the minimum processing time for this ticket type.',
-                ], 400);
+                abort(400, 'Actual processing time must be set and greater than or equal to the minimum processing time for this ticket type.');
             }
 
             if ($fields['actualProcessingTime'] % 10 != 0) {
-                return response([
-                    'message' => 'Actual processing time must be a multiple of 10 minutes.',
-                ], 400);
+                abort(400, 'Actual processing time must be a multiple of 10 minutes.');
             }
         }
 
-        DB::beginTransaction();
+        return $fields;
+    }
 
-        try {
-            if (! $ticket->handler) {
-                $ticketGroup = $ticket->group;
-                $handlerAdmin = $authUser;
-                if ($ticketGroup && ! $ticketGroup->users()->where('user_id', $authUser->id)->first()) {
-                    // Non capita mai, ma se l'utente non è nel gruppo, si prende il primo admin del gruppo.
-                    $groupUser = $ticketGroup->users()->where('is_admin', 1)->first();
-                    if ($groupUser) {
-                        $handlerAdmin = $groupUser;
-                    }
+    private function applyClosure(Ticket $ticket, array $fields, int $closedTicketStageId, User $authUser): void
+    {
+        if (! $ticket->handler) {
+            $ticketGroup = $ticket->group;
+            $handlerAdmin = $authUser;
+            if ($ticketGroup && ! $ticketGroup->users()->where('user_id', $authUser->id)->first()) {
+                // Non capita mai, ma se l'utente non è nel gruppo, si prende il primo admin del gruppo.
+                $groupUser = $ticketGroup->users()->where('is_admin', 1)->first();
+                if ($groupUser) {
+                    $handlerAdmin = $groupUser;
                 }
-
-                $ticket->update([
-                    'admin_user_id' => $handlerAdmin->id,
-                ]);
-
-                $update = TicketStatusUpdate::create([
-                    'ticket_id' => $ticket->id,
-                    'user_id' => $authUser->id,
-                    'content' => "Modifica automatica: Ticket assegnato all'utente ".$handlerAdmin->name.' '.($handlerAdmin->surname ?? ''),
-                    'type' => 'assign',
-                ]);
             }
-
-            $oldStageId = $ticket->stage_id;
 
             $ticket->update([
-                'stage_id' => $closedTicketStageId,
-                'actual_processing_time' => $fields['actualProcessingTime'] ?? null,
-                'work_mode' => $request->workMode,
-                'is_rejected' => $request->isRejected,
-                'no_user_response' => $fields['no_user_response'] ?? false,
-                'ticket_cause_id' => $fields['ticket_cause_id'] ?? $ticket->ticket_cause_id,
-                'is_billable' => array_key_exists('is_billable', $fields) ? $fields['is_billable'] : $ticket->is_billable,
-                'billable_value_cause_id' => array_key_exists('billable_value_cause_id', $fields) ? $fields['billable_value_cause_id'] : $ticket->billable_value_cause_id,
-                'is_billed' => array_key_exists('is_billed', $fields) ? $fields['is_billed'] : $ticket->is_billed,
-                'invoice_id' => array_key_exists('invoice_id', $fields) ? $fields['invoice_id'] : $ticket->invoice_id,
-                'missing_invoice_note' => array_key_exists('missing_invoice_note', $fields) ? $fields['missing_invoice_note'] : $ticket->missing_invoice_note,
+                'admin_user_id' => $handlerAdmin->id,
             ]);
 
-            $update = TicketStatusUpdate::create([
+            TicketStatusUpdate::create([
                 'ticket_id' => $ticket->id,
                 'user_id' => $authUser->id,
-                'old_stage_id' => $oldStageId,
-                'new_stage_id' => $closedTicketStageId,
-                'content' => $fields['message'],
-                'type' => 'closing',
-                'show_to_user' => $request->sendMail,
+                'content' => "Modifica automatica: Ticket assegnato all'utente ".$handlerAdmin->name.' '.($handlerAdmin->surname ?? ''),
+                'type' => 'assign',
             ]);
-
-            // Invalida la cache per chi ha creato il ticket e per i referenti.
-            $ticket->invalidateCache();
-
-            DB::commit();
-
-            dispatch(new SendUpdateEmail($update));
-
-            // Controllare se si deve inviare la mail (l'invio al data_owner e al cliente sono separati per dare maggiore scelta all'admin)
-            if ($request->sendMail == true) {
-                // Invio mail al cliente
-                // sendMail($dafeultMail, $fields['message']);
-                $brand_url = $ticket->brandUrl();
-                dispatch(new SendCloseTicketEmail($ticket, $fields['message'], $brand_url));
-            }
-
-            // Controllare se si deve inviare la mail al data_owner (l'invio al data_owner e al cliente sono separati per dare maggiore scelta all'admin)
-            if ($request->sendToDataOwner == true && (isset($ticket->company->data_owner_email) && filter_var($ticket->company->data_owner_email, FILTER_VALIDATE_EMAIL))) {
-                // Invio mail al data_owner del cliente
-                // sendMail($dafeultMail, $fields['message']);
-                $brand_url = $ticket->brandUrl();
-                dispatch(new SendCloseTicketEmail($ticket, $fields['message'], $brand_url, true));
-            }
-
-            return response([
-                'ticket' => $ticket,
-            ], 200);
-        } catch (\Exception $e) {
-            DB::rollBack();
-            Log::error('Errore durante la chiusura del ticket. Request: '.json_encode($request->all()).' - Errore: '.$e->getMessage());
-
-            return response([
-                'message' => 'Errore durante la chiusura del ticket: '.$e->getMessage(),
-            ], 500);
         }
+
+        $oldStageId = $ticket->stage_id;
+
+        $ticket->update([
+            'stage_id' => $closedTicketStageId,
+            'actual_processing_time' => $fields['actualProcessingTime'] ?? null,
+            'work_mode' => $fields['workMode'],
+            'is_rejected' => $fields['isRejected'],
+            'no_user_response' => $fields['no_user_response'] ?? false,
+            'ticket_cause_id' => $fields['ticket_cause_id'] ?? $ticket->ticket_cause_id,
+            'is_billable' => array_key_exists('is_billable', $fields) ? $fields['is_billable'] : $ticket->is_billable,
+            'billable_value_cause_id' => array_key_exists('billable_value_cause_id', $fields) ? $fields['billable_value_cause_id'] : $ticket->billable_value_cause_id,
+            'is_billed' => array_key_exists('is_billed', $fields) ? $fields['is_billed'] : $ticket->is_billed,
+            'invoice_id' => array_key_exists('invoice_id', $fields) ? $fields['invoice_id'] : $ticket->invoice_id,
+            'missing_invoice_note' => array_key_exists('missing_invoice_note', $fields) ? $fields['missing_invoice_note'] : $ticket->missing_invoice_note,
+        ]);
+
+        if (($fields['mark_form_incorrect'] ?? false) && $fields['isRejected']) {
+            $ticket->update(['is_form_correct' => false]);
+        }
+
+        $update = TicketStatusUpdate::create([
+            'ticket_id' => $ticket->id,
+            'user_id' => $authUser->id,
+            'old_stage_id' => $oldStageId,
+            'new_stage_id' => $closedTicketStageId,
+            'content' => $fields['message'],
+            'type' => 'closing',
+            'show_to_user' => $fields['sendMail'] ?? false,
+        ]);
+
+        DB::afterCommit(function () use ($ticket, $fields, $update) {
+            rescue(fn () => $ticket->invalidateCache());
+            rescue(fn () => dispatch(new SendUpdateEmail($update)));
+
+            if ($fields['sendMail'] ?? false) {
+                rescue(fn () => dispatch(new SendCloseTicketEmail($ticket, $fields['message'], $ticket->brandUrl())));
+            }
+
+            if ($fields['sendToDataOwner'] ?? false) {
+                rescue(function () use ($ticket, $fields) {
+                    if (filter_var($ticket->company->data_owner_email, FILTER_VALIDATE_EMAIL)) {
+                        dispatch(new SendCloseTicketEmail($ticket, $fields['message'], $ticket->brandUrl(), true));
+                    }
+                });
+            }
+        });
     }
 
     public function assignToGroup(Ticket $ticket, Request $request)
@@ -2990,7 +3065,7 @@ class TicketController extends Controller
             'files',
         ]);
         $this->maskSupportUserIfNeeded($user, $ticket);
-        $this->addVirtualFields($ticket);
+        $this->addVirtualFields($ticket, $user);
 
         return response(['ticket' => $ticket, 'from' => time()], 200);
     }
@@ -4498,35 +4573,53 @@ class TicketController extends Controller
     /**
      * Aggiunge campi virtuali per il frontend
      */
-    private function addVirtualFields($ticket): void
+    private function addVirtualFields(Ticket $ticket, User $user): void
     {
-        $childTicket = Ticket::where('parent_ticket_id', $ticket->id)->first();
-        $ticket->child_ticket_id = $childTicket->id ?? null;
+        $children = $ticket->children()->orderBy('id')->get()
+            ->filter(fn (Ticket $child) => $this->canViewTicket($user, $child));
+        $ticket->linked_children = $children->map(fn (Ticket $child) => [
+            'id' => $child->id,
+            'type' => $child->parent_link_type ?? Ticket::PARENT_REPLACEMENT,
+        ])->values();
+        $ticket->child_ticket_id = $children->first(
+            fn (Ticket $child) => $child->parent_link_type !== Ticket::PARENT_RELATED
+        )?->id;
 
-        $reopenChildTicket = Ticket::where('reopen_parent_id', $ticket->id)->first();
-        $ticket->reopen_child_ticket_id = $reopenChildTicket->id ?? null;
+        $parent = $ticket->parent;
+        if ($parent && $this->canViewTicket($user, $parent)) {
+            $ticket->parent_link_type ??= Ticket::PARENT_REPLACEMENT;
+        } else {
+            $ticket->parent_ticket_id = null;
+            $ticket->parent_link_type = null;
+        }
+        $ticket->unsetRelation('parent');
 
-        $closingUpdate = $ticket->statusUpdates()
-            ->where('type', 'closing')
-            ->orderBy('created_at', 'desc')
-            ->first();
-
-        $ticket->closed_at = $closingUpdate->created_at ?? null;
-        $ticket->can_reopen = $this->canReopenTicket($ticket, $closingUpdate, $childTicket);
+        $reopenChild = $ticket->reopenedChild()->first();
+        $ticket->reopen_child_ticket_id = $reopenChild && $this->canViewTicket($user, $reopenChild) ? $reopenChild->id : null;
+        $closingUpdate = $ticket->statusUpdates()->where('type', 'closing')->latest('created_at')->first();
+        $ticket->closed_at = $closingUpdate?->created_at;
+        $closedStageId = TicketStage::where('system_key', 'closed')->value('id');
+        $ticket->can_reopen = $this->canReopenTicket($ticket, $closedStageId, $closingUpdate);
+        $ticket->can_notify_data_owner = $user->is_admin
+            && filter_var($ticket->company?->data_owner_email, FILTER_VALIDATE_EMAIL) !== false;
+        $ticket->can_manage_linked_tickets = config('app.linked_ticket_actions')
+            && $user->is_admin && $this->canViewTicket($user, $ticket);
     }
 
-    /**
-     * Verifica se il ticket può essere riaperto
-     */
-    private function canReopenTicket($ticket, $closingUpdate, $childTicket): bool
+    private function canReopenTicket(Ticket $ticket, int $closedStageId, ?TicketStatusUpdate $closingUpdate = null, bool $lock = false): bool
     {
-        if (! $closingUpdate) {
+        if ($ticket->stage_id != $closedStageId) {
             return false;
         }
 
-        return $ticket->status == 5 &&
-               (time() - strtotime($closingUpdate->created_at)) < (7 * 24 * 60 * 60) &&
-               ! $childTicket;
+        $closingUpdate ??= $ticket->statusUpdates()->where('type', 'closing')->latest('created_at')
+            ->when($lock, fn ($query) => $query->lockForUpdate())->first();
+        if (! $closingUpdate || $closingUpdate->created_at->lte(now()->subDays(7))) {
+            return false;
+        }
+
+        return ! $ticket->replacementTickets()->when($lock, fn ($query) => $query->lockForUpdate())->first(['id'])
+            && ! $ticket->reopenedChild()->when($lock, fn ($query) => $query->lockForUpdate())->first(['id']);
     }
 
     /**

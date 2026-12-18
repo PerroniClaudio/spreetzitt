@@ -408,6 +408,13 @@ tail -f storage/logs/laravel.log
 
 ## 🚀 Deployment e Ottimizzazioni
 
+### Rilascio dei collegamenti padre–figlio
+
+1. Con `LINKED_TICKET_ACTIONS=false`, eseguire il backup e rilevare il numero di ticket e le coppie `(id, parent_ticket_id)` con padre valorizzato. Esaminare eventuali padri con più sostituzioni storiche, cicli e legami tra aziende diverse.
+2. Applicare la migrazione `2026_12_17_000002_extend_ticket_parent_links` prima di distribuire il backend e il frontend aggiornati. Su MySQL l'operazione modifica la tabella `tickets`. Usare lo staging per misurare la durata e i lock su dati rappresentativi.
+3. Prima dell'attivazione, ricontrollare le coppie storiche e la regola `ON DELETE SET NULL` del vincolo `tickets_parent_ticket_keep_children_fk`. Verificare che il vecchio comando mostri e crei ancora le sostituzioni. In staging provare il nuovo flusso con il flag attivo, incluse chiusura normale, rifiuto, associazione di un ticket esistente, riapertura, errori di validazione e conservazione dei figli alla cancellazione del padre.
+4. Impostare `LINKED_TICKET_ACTIONS=true` sul backend e rigenerare la cache di configurazione dove è in uso. Per sospendere la funzione, ripristinare `false` e mantenere il backend compatibile e la migrazione. I collegamenti nuovi restano leggibili. La migrazione impedisce il rollback dello schema se esistono legami già classificati.
+
 ### Ottimizzazioni Produzione
 
 ```bash

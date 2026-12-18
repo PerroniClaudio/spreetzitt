@@ -161,6 +161,10 @@ Route::middleware(['auth:sanctum', 'admin.or.company'])->group(function () {
     Route::post('/ticket/{ticket}/connect-to-scheduling', [App\Http\Controllers\TicketController::class, 'connectToSchedulingTicket']);
     Route::post('/ticket/{ticket}/remove-scheduling-connection', [App\Http\Controllers\TicketController::class, 'removeSchedulingConnection']);
     // Main tickets Routes (admin only in the controller)
+    Route::get('/ticket/{ticket}/linked-children/{child}/preview', [App\Http\Controllers\TicketController::class, 'previewExistingChild'])->whereNumber('child');
+    Route::post('/ticket/{ticket}/linked-children', [App\Http\Controllers\TicketController::class, 'linkExistingChild']);
+    Route::delete('/ticket/{ticket}/linked-children/{child}', [App\Http\Controllers\TicketController::class, 'unlinkExistingChild'])->whereNumber('child');
+
     Route::get('/ticket/{ticket}/available-main-tickets', [App\Http\Controllers\TicketController::class, 'getAvailableMainTickets']);
     Route::get('/ticket/{ticket}/main-ticket-connections', [App\Http\Controllers\TicketController::class, 'getMainTicketConnections']);
     Route::post('/ticket/{ticket}/make-main', [App\Http\Controllers\TicketController::class, 'makeMain']);
