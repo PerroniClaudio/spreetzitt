@@ -1,14 +1,20 @@
 <?php
 
+use App\Exports\TicketsExport;
+use App\Exports\UserReportExport;
+use App\Jobs\GeneratePdfReport;
 use App\Models\Brand;
 use App\Models\Company;
 use App\Models\Hardware;
 use App\Models\Ticket;
 use App\Models\TicketMessage;
+use App\Models\TicketReportExport;
+use App\Models\TicketReportPdfExport;
 use App\Models\TicketStage;
 use App\Models\TicketType;
 use App\Models\TicketTypeCategory;
 use App\Models\User;
+use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Hash;
@@ -159,4 +165,102 @@ it('backfills recognizable hardware answers only on first messages and can be ru
     $this->type->typeFormField()->delete();
     $this->artisan('tickets:backfill-webform-hardware', ['--chunk' => 2])->assertSuccessful();
     expect($formMessage->fresh()->webform_metadata)->toBe(['hardware_fields' => ['PC interessati']]);
+});
+
+it('uses the saved hardware labels in ticket messages, reports and exports after the form changes', function () {
+    $answers = $this->answers + ['Altro campo' => 'Risposta originale'];
+    $ticketId = $this->postJson('/api/ticket', array_replace($this->opening, ['messageData' => $answers]))
+        ->assertCreated()->json('ticket.id');
+    $ticket = Ticket::findOrFail($ticketId);
+
+    $hardwareField = $this->type->typeFormField()->sole();
+    $hardwareField->update(['field_label' => 'PC rinominati']);
+    $hardwareField->delete();
+    $this->type->typeFormField()->create([
+        'field_name' => 'new_hardware',
+        'field_type' => 'hardware',
+        'field_label' => 'Altro campo',
+        'required' => false,
+        'hardware_accessory_include' => 'both',
+    ]);
+
+    $this->getJson("/api/ticket/{$ticketId}/messages")->assertOk()
+        ->assertJsonPath('ticket_messages.0.webform_metadata.hardware_fields', ['PC interessati'])
+        ->assertJsonPath('ticket_messages.1.message', $this->opening['description']);
+
+    $this->getJson("/api/ticket/{$ticketId}/report")->assertOk()
+        ->assertJsonPath('webform_data.Altro campo', 'Risposta originale')
+        ->assertJsonPath('webform_data.Immobili', $answers['Immobili'])
+        ->assertJsonPath('webform_data.PC interessati.0', fn ($value) => str_contains($value, 'Dell Latitude'));
+
+    $filters = [
+        'company_id' => $this->company->id,
+        'from' => now()->subDay()->toDateString(),
+        'to' => now()->toDateString(),
+        'type_filter' => 'all',
+    ];
+    $this->getJson('/api/ticket-report/batch?'.http_build_query($filters))->assertOk()
+        ->assertJsonPath('data.0.webform_data.Altro campo', 'Risposta originale')
+        ->assertJsonPath('data.0.webform_data.PC interessati.0', fn ($value) => str_contains($value, 'Dell Latitude'));
+
+    $export = new TicketsExport($filters['company_id'], $filters['from'], $filters['to']);
+    $userReport = new TicketReportExport([
+        'company_id' => $filters['company_id'],
+        'start_date' => $filters['from'],
+        'end_date' => now()->endOfDay(),
+        'optional_parameters' => '{}',
+    ]);
+    $userExport = new UserReportExport($userReport);
+
+    expect($export->array()[1][0][5])->toContain('Dell Latitude', 'Altro campo: Risposta originale')
+        ->and($userExport->array()[1][0][7])->toContain('Dell Latitude', 'Altro campo: Risposta originale');
+
+    $formMessage = $ticket->messages()->orderBy('id')->firstOrFail();
+    $metadata = $formMessage->webform_metadata;
+    $formMessage->update(['webform_metadata' => null]);
+
+    $this->getJson("/api/ticket/{$ticketId}/report")->assertOk()
+        ->assertJsonPath('webform_data.PC interessati', $answers['PC interessati'])
+        ->assertJsonPath('webform_data.Altro campo', 'Risposta originale');
+
+    $formMessage->update(['webform_metadata' => $metadata]);
+    $this->type->brand->update(['logo_url' => null]);
+    $closedStage = TicketStage::where('system_key', 'closed')->sole();
+    $ticket->update([
+        'stage_id' => $closedStage->id,
+        'actual_processing_time' => 20,
+        'is_billable' => false,
+        'is_billing_validated' => true,
+        'work_mode' => 'remote',
+    ]);
+    $ticket->statusUpdates()->create([
+        'user_id' => $this->admin->id,
+        'content' => 'Concluso',
+        'type' => 'closing',
+        'new_stage_id' => $closedStage->id,
+    ]);
+    config(['app.object_storage_method' => 'default', 'filesystems.default' => 'local']);
+    Storage::fake('local');
+    $report = TicketReportPdfExport::create([
+        'company_id' => $this->company->id,
+        'user_id' => $this->admin->id,
+        'start_date' => $filters['from'],
+        'end_date' => $filters['to'],
+        'optional_parameters' => json_encode(['type' => 'all']),
+        'file_name' => 'hardware.pdf',
+        'file_path' => 'hardware.pdf',
+        'send_email' => false,
+    ]);
+    Pdf::shouldReceive('setOptions')->once();
+    Pdf::shouldReceive('loadView')->once()->withArgs(function (string $view, array $data) use ($ticketId) {
+        $row = collect($data['tickets'])->firstWhere('id', $ticketId);
+
+        return $view === 'pdf.exportpdf'
+            && $row['hardwareFields'] === ['PC interessati']
+            && $row['webform_data']->{'PC interessati'}[0]['make'] === 'Dell'
+            && $row['webform_data']->{'Altro campo'} === 'Risposta originale';
+    })->andReturnSelf();
+    Pdf::shouldReceive('output')->once()->andReturn('PDF');
+    (new GeneratePdfReport($report))->handle();
+    expect((bool) $report->fresh()->is_generated)->toBeTrue();
 });

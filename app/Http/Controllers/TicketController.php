@@ -3833,7 +3833,8 @@ class TicketController extends Controller
 
         //? Webform
 
-        $webform_data = (object) json_decode($ticket->messages()->first()?->message ?? 'null');
+        $formMessage = $ticket->messages()->orderBy('id')->first();
+        $webform_data = (object) json_decode($formMessage?->message ?? 'null');
 
         if (isset($webform_data->office)) {
             $companyForOffice = $ticket->company;
@@ -3857,29 +3858,8 @@ class TicketController extends Controller
             $webform_data->referer_it = $referer_it ? $referer_it->name.' '.$referer_it->surname : null;
         }
 
-        $hardwareFields = $ticket->ticketType->typeFormField()->where('field_type', 'hardware')->pluck('field_label')->map(function ($field) {
-            return strtolower($field);
-        })->toArray();
-
-        if (isset($webform_data)) {
-            foreach ($webform_data as $key => $value) {
-                if (in_array(strtolower($key), $hardwareFields)) {
-                    // value è un array di id
-                    foreach ($value as $index => $hardware_id) {
-                        // Non è detto che l'hardware esista ancora. Se esiste si aggiungono gli altri valori
-                        $hardware = $ticket->hardware()->where('hardware_id', $hardware_id)->first();
-                        if ($hardware) {
-                            $webform_data->$key[$index] = $hardware->id.' ('.$hardware->make.' '
-                                .$hardware->model.' '.$hardware->serial_number
-                                .($hardware->company_asset_number ? ' '.$hardware->company_asset_number : '')
-                                .($hardware->support_label ? ' '.$hardware->support_label : '')
-                                .')';
-                        } else {
-                            $webform_data->$key[$index] = $webform_data->$key[$index].' (assente)';
-                        }
-                    }
-                }
-            }
+        foreach (TicketWebformMetadata::hardwareDisplayValues($ticket, $formMessage, $webform_data) as $label => $values) {
+            $webform_data->{$label} = $values;
         }
 
         $ticket->ticketType->category = $ticket->ticketType->category->get();
@@ -3965,9 +3945,9 @@ class TicketController extends Controller
 
         if ($request->useCache) {
             if ($user['is_admin'] == 1) {
-                $cacheKey = 'admin_batch_report_'.$request->company_id.'_'.$request->from.'_'.$request->to.'_'.$request->type_filter;
+                $cacheKey = 'admin_batch_report_webform_metadata_'.$request->company_id.'_'.$request->from.'_'.$request->to.'_'.$request->type_filter;
             } else {
-                $cacheKey = 'user_batch_report_'.$request->company_id.'_'.$request->from.'_'.$request->to.'_'.$request->type_filter;
+                $cacheKey = 'user_batch_report_webform_metadata_'.$request->company_id.'_'.$request->from.'_'.$request->to.'_'.$request->type_filter;
             }
 
             if (Cache::has($cacheKey)) {
@@ -4008,11 +3988,8 @@ class TicketController extends Controller
                 ($filter == 'incident' && $ticket['category']['is_problem'] == 1)
             ) {
 
-                if (! $ticket->messages()->first()) {
-                    continue;
-                }
-
-                $webform_data = json_decode($ticket->messages()->first()->message);
+                $formMessage = $ticket->messages()->orderBy('id')->first();
+                $webform_data = json_decode($formMessage?->message ?? 'null');
 
                 if (! $webform_data) {
                     continue;
@@ -4035,29 +4012,8 @@ class TicketController extends Controller
                     $webform_data->referer_it = $referer_it ? $referer_it->name.' '.$referer_it->surname : null;
                 }
 
-                $hardwareFields = $ticket->ticketType->typeFormField()->where('field_type', 'hardware')->pluck('field_label')->map(function ($field) {
-                    return strtolower($field);
-                })->toArray();
-
-                if (isset($webform_data)) {
-                    foreach ($webform_data as $key => $value) {
-                        if (in_array(strtolower($key), $hardwareFields)) {
-                            // value è un array di id
-                            foreach ($value as $index => $hardware_id) {
-                                // Non è detto che l'hardware esista ancora. Se esiste si aggiungono gli altri valori
-                                $hardware = $ticket->hardware()->where('hardware_id', $hardware_id)->first();
-                                if ($hardware) {
-                                    $webform_data->$key[$index] = $hardware->id.' ('.$hardware->make.' '
-                                        .$hardware->model.' '.$hardware->serial_number
-                                        .($hardware->company_asset_number ? ' '.$hardware->company_asset_number : '')
-                                        .($hardware->support_label ? ' '.$hardware->support_label : '')
-                                        .')';
-                                } else {
-                                    $webform_data->$key[$index] = $webform_data->$key[$index].' (assente)';
-                                }
-                            }
-                        }
-                    }
+                foreach (TicketWebformMetadata::hardwareDisplayValues($ticket, $formMessage, $webform_data) as $label => $values) {
+                    $webform_data->{$label} = $values;
                 }
 
                 //? Avanzamento

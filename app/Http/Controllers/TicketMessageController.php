@@ -35,7 +35,7 @@ class TicketMessageController extends Controller
                 );
             },
             'user.companies:id,name',
-        ])->get();
+        ])->orderBy('id')->get();
 
         // Se la richiesta è di un utente nascondere i dati degli admin
         if (! $request->user()->is_admin) {

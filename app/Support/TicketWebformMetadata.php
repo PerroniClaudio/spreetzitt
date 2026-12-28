@@ -2,6 +2,9 @@
 
 namespace App\Support;
 
+use App\Models\Ticket;
+use App\Models\TicketMessage;
+
 class TicketWebformMetadata
 {
     public static function fromMessageData(mixed $messageData, iterable $hardwareLabels): ?array
@@ -25,6 +28,49 @@ class TicketWebformMetadata
         }
 
         return ['hardware_fields' => array_values(array_unique($hardwareFields))];
+    }
+
+    public static function hardwareSelections(?TicketMessage $message, mixed $messageData): array
+    {
+        $labels = $message?->webform_metadata['hardware_fields'] ?? [];
+        if (! is_array($labels) || (! is_object($messageData) && ! is_array($messageData))) {
+            return [];
+        }
+
+        $answers = (array) $messageData;
+        $selections = [];
+
+        foreach ($labels as $label) {
+            if (is_string($label) && self::isHardwareSelection($answers[$label] ?? null)) {
+                $selections[$label] = $answers[$label];
+            }
+        }
+
+        return $selections;
+    }
+
+    public static function hardwareDisplayValues(Ticket $ticket, ?TicketMessage $message, mixed $messageData): array
+    {
+        $selections = self::hardwareSelections($message, $messageData);
+        if ($selections === []) {
+            return [];
+        }
+
+        $associatedHardware = $ticket->hardware()->get()->keyBy('id');
+        $displayValues = [];
+
+        foreach ($selections as $label => $ids) {
+            foreach ($ids as $id) {
+                $hardware = $associatedHardware->get($id);
+                $displayValues[$label][] = $hardware
+                    ? $hardware->id.' ('.$hardware->make.' '.$hardware->model.' '.$hardware->serial_number
+                        .($hardware->company_asset_number ? ' '.$hardware->company_asset_number : '')
+                        .($hardware->support_label ? ' '.$hardware->support_label : '').')'
+                    : $id.' (assente)';
+            }
+        }
+
+        return $displayValues;
     }
 
     private static function isHardwareSelection(mixed $value): bool

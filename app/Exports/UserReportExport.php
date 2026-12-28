@@ -6,6 +6,7 @@ use App\Models\Office;
 use App\Models\Ticket;
 use App\Models\TicketReportExport;
 use App\Models\User;
+use App\Support\TicketWebformMetadata;
 use Maatwebsite\Excel\Concerns\FromArray;
 
 class UserReportExport implements FromArray
@@ -52,20 +53,16 @@ class UserReportExport implements FromArray
 
         foreach ($tickets as $ticket) {
 
-            $messages = $ticket->messages;
-            $webform = json_decode($messages->first()->message, true);
+            $messages = $ticket->messages->sortBy('id');
+            $formMessage = $messages->first();
+            $webform = json_decode($formMessage?->message ?? 'null', true);
             $webform_text = '';
             $has_referer = false;
             $has_referer_it = false;
             $referer_name = '';
             $referer_it_name = '';
 
-            // Recupera i campi hardware per poterli intercettare e riempire coi dati dell'hardware selezionato.
-            // Se viene modificato il form (es. un campo hardware viene eliminato) non si può più intercettare il tipo di campo dal nome
-            // e risulteranno solo gli id al posto degli altri dati dell'hardware selezionato.
-            $hardwareFields = $ticket->ticketType->typeFormField()->where('field_type', 'hardware')->pluck('field_label')->map(function ($field) {
-                return strtolower($field);
-            });
+            $hardwareValues = TicketWebformMetadata::hardwareDisplayValues($ticket, $formMessage, $webform);
 
             if (isset($webform)) {
                 foreach ($webform as $key => $value) {
@@ -94,26 +91,7 @@ class UserReportExport implements FromArray
 
                         continue;
                     }
-                    if (in_array(strtolower($key), $hardwareFields->toArray())) {
-                        foreach ($value as $index => $hardware_id) {
-                            // Non è detto che l'hardware esista ancora. Se esiste si aggiungono gli altri valori
-                            $hardware = $ticket->hardware()->where('hardware_id', $hardware_id)->first();
-                            if ($hardware) {
-                                $webform[$key][$index] = $hardware->id.' ('.$hardware->make.' '
-                                    .$hardware->model.' '.$hardware->serial_number
-                                    .($hardware->company_asset_number ? ' '.$hardware->company_asset_number : '')
-                                    .($hardware->support_label ? ' '.$hardware->support_label : '')
-                                    .')';
-                            } else {
-                                $webform[$key][$index] = $webform[$key][$index].' (assente)';
-                            }
-                        }
-                        $webform_text .= $key.': '.(is_array($webform[$key]) ? implode(', ', $webform[$key]) : $webform[$key])."\n ";
-
-                        continue;
-                    }
-
-                    // Negli altri casi si aggiunge e basta
+                    $value = $hardwareValues[$key] ?? $value;
                     $webform_text .= $key.': '.(is_array($value) ? implode(', ', $value) : $value)."\n ";
                 }
                 // Poi si aggiunge la descrizione. (si può spostare anche all'inizio volendo)

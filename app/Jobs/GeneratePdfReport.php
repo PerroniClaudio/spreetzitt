@@ -10,6 +10,7 @@ use App\Models\TicketStage;
 use App\Models\TicketStatusUpdate;
 use App\Models\User;
 use App\Support\TicketReportOutcomes;
+use App\Support\TicketWebformMetadata;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Exception as Exception;
 use Illuminate\Bus\Queueable;
@@ -290,11 +291,8 @@ class GeneratePdfReport implements ShouldQueue
                         }
                     }
 
-                    if (! $ticket->messages()->first()) {
-                        continue;
-                    }
-
-                    $webform_data = json_decode($ticket->messages()->first()->message);
+                    $formMessage = $ticket->messages()->orderBy('id')->first();
+                    $webform_data = json_decode($formMessage?->message ?? 'null');
 
                     if (! $webform_data) {
                         continue;
@@ -317,51 +315,23 @@ class GeneratePdfReport implements ShouldQueue
                         $webform_data->referer_it = $referer_it ? $referer_it->name.' '.$referer_it->surname : null;
                     }
 
-                    $hardwareFields = $ticket->ticketType->typeFormField()->where('field_type', 'hardware')->pluck('field_label')->map(function ($field) {
-                        return strtolower($field);
-                    })->toArray();
+                    $hardwareSelections = TicketWebformMetadata::hardwareSelections($formMessage, $webform_data);
+                    $hardwareFields = array_map('strval', array_keys($hardwareSelections));
+                    $associatedHardware = $hardwareSelections === [] ? collect() : $ticket->hardware()->get()->keyBy('id');
 
-                    if (isset($webform_data)) {
-                        foreach ($webform_data as $key => $value) {
-                            if (in_array(strtolower($key), $hardwareFields)) {
-                                // value è un array di id
-                                foreach ($value as $index => $hardware_id) {
-                                    // Non è detto che l'hardware esista ancora. Se esiste si aggiungono gli altri valori
-                                    $hardware = $ticket->hardware()->where('hardware_id', $hardware_id)->first();
-                                    // if ($hardware) {
-                                    //     $webform_data->$key[$index] = $hardware->id.' ('.$hardware->make.' '
-                                    //         .$hardware->model.' '.$hardware->serial_number
-                                    //         .($hardware->company_asset_number ? ' '.$hardware->company_asset_number : '')
-                                    //         .($hardware->support_label ? ' '.$hardware->support_label : '')
-                                    //         .')';
-                                    // } else {
-                                    //     $webform_data->$key[$index] = $webform_data->$key[$index].' (assente)';
-                                    // }
-                                    if ($hardware) {
-                                        $webform_data->$key[$index] = [
-                                            'id' => $hardware->id,
-                                            'make' => $hardware->make,
-                                            'model' => $hardware->model,
-                                            'serial_number' => $hardware->serial_number,
-                                            'company_asset_number' => $hardware->company_asset_number,
-                                            'support_label' => $hardware->support_label,
-                                        ];
+                    foreach ($hardwareSelections as $label => $ids) {
+                        $webform_data->{$label} = array_map(function ($id) use ($associatedHardware) {
+                            $hardware = $associatedHardware->get($id);
 
-                                        // $hardware->id.' ('.$hardware->make.' '
-                                        // .$hardware->model.' '.$hardware->serial_number
-                                        // .($hardware->company_asset_number ? ' '.$hardware->company_asset_number : '')
-                                        // .($hardware->support_label ? ' '.$hardware->support_label : '')
-                                        // .')';
-                                    } else {
-                                        $webform_data->$key[$index] = [
-                                            'id' => $hardware_id,
-                                        ];
-                                        // $webform_data->$key[$index] = $webform_data->$key[$index].' (assente)';
-                                    }
-
-                                }
-                            }
-                        }
+                            return $hardware ? [
+                                'id' => $hardware->id,
+                                'make' => $hardware->make,
+                                'model' => $hardware->model,
+                                'serial_number' => $hardware->serial_number,
+                                'company_asset_number' => $hardware->company_asset_number,
+                                'support_label' => $hardware->support_label,
+                            ] : ['id' => $id];
+                        }, $ids);
                     }
 
                     // Presa in carico

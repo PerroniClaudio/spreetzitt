@@ -1106,7 +1106,7 @@
                                     $hardwareFields = [];
                                     
                                     foreach ($ticket['webform_data'] as $key => $value) {
-                                        if (in_array(strtolower($key), $ticket['hardwareFields'])) {
+                                        if (in_array((string) $key, $ticket['hardwareFields'], true)) {
                                             $hardwareFields[$key] = $value;
                                         } else {
                                             $webformFields[$key] = $value;
@@ -1114,14 +1114,14 @@
                                     }
                                     
                                     // Unisce prima i campi normali, poi quelli hardware
-                                    $sortedWebformData = array_merge($webformFields, $hardwareFields);
+                                    $sortedWebformData = $webformFields + $hardwareFields;
 
                                     $closedTr = false;
                                 @endphp
 
                                 @foreach ($sortedWebformData as $key => $value)
 
-                                    @if (in_array(strtolower($key), $ticket['hardwareFields']))
+                                    @if (in_array((string) $key, $ticket['hardwareFields'], true))
 
                                         {{-- 
                                             Se serve, chiude tr. Per capire se chiuderlo vede se l'iteration è > 1 e il resto di iteration/3 è diverso da 1, 
@@ -1437,7 +1437,7 @@
                                     $hardwareFields = [];
                                     
                                     foreach ($ticket['webform_data'] as $key => $value) {
-                                        if (in_array(strtolower($key), $ticket['hardwareFields'])) {
+                                        if (in_array((string) $key, $ticket['hardwareFields'], true)) {
                                             $hardwareFields[$key] = $value;
                                         } else {
                                             $webformFields[$key] = $value;
@@ -1445,14 +1445,14 @@
                                     }
                                     
                                     // Unisce prima i campi normali, poi quelli hardware
-                                    $sortedWebformData = array_merge($webformFields, $hardwareFields);
+                                    $sortedWebformData = $webformFields + $hardwareFields;
 
                                     $closedTr = false;
                                 @endphp
 
                                 @foreach ($sortedWebformData as $key => $value)
                                     
-                                    @if (in_array(strtolower($key), $ticket['hardwareFields']))
+                                    @if (in_array((string) $key, $ticket['hardwareFields'], true))
 
                                         {{-- 
                                             Se serve, chiude tr. Per capire se chiuderlo vede se l'iteration è > 1 e il resto di iteration/3 è diverso da 1, 
