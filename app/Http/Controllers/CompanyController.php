@@ -134,10 +134,7 @@ class CompanyController extends Controller
             ], 404);
         }
 
-        /**
-         * @disregard Intelephense non rileva il metodo temporaryUrl
-         */
-        $company->logo_url = $company->logo_url != null ? FileUploadController::generateSignedUrlForFile($company->logo_url, 70) : '';
+        $company->logo_url = $company->temporaryLogoUrl();
 
         return response([
             'company' => $company,
@@ -614,7 +611,7 @@ class CompanyController extends Controller
             $file = $request->file('file');
             $file_name = time().'_'.$file->getClientOriginalName();
 
-            $path = 'company/'.$company->id.'/logo/';
+            $path = 'company/'.$company->id.'/logo';
 
             $storeFile = FileUploadController::storeFile($file, $path, $file_name);
 

@@ -5,6 +5,7 @@ namespace App\Models;
 use App\Http\Controllers\FileUploadController;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
+use League\Flysystem\WhitespacePathNormalizer;
 
 class Company extends Model
 {
@@ -117,10 +118,13 @@ class Company extends Model
         return $this->hasMany(WeeklyTime::class);
     }
 
-    public function temporaryLogoUrl()
+    public function temporaryLogoUrl(): string
     {
         if ($this->logo_url) {
-            return FileUploadController::generateSignedUrlForFile($this->logo_url, 70);
+            // Gli upload precedenti potevano salvare un doppio slash nel database, che Flysystem rimuoveva in scrittura.
+            $path = (new WhitespacePathNormalizer)->normalizePath($this->logo_url);
+
+            return FileUploadController::generateSignedUrlForFile($path, 70, addStoragePrefix: false);
         }
 
         return '';
