@@ -24,6 +24,7 @@ use App\Models\TicketStatusUpdate;
 use App\Models\TicketType;
 use App\Models\User;
 use App\Support\TicketReportAccess;
+use App\Support\TicketWebformMetadata;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\Request;
@@ -429,10 +430,13 @@ class TicketController extends Controller
                     ]);
                 }
 
+                $hardwareFields = $ticketType->typeHardwareFormField();
+
                 TicketMessage::create([
                     'ticket_id' => $ticket->id,
                     'user_id' => $user->id,
                     'message' => json_encode($request['messageData']),
+                    'webform_metadata' => TicketWebformMetadata::fromMessageData($request['messageData'], $hardwareFields->pluck('field_label')),
                     // 'is_read' => 1
                 ]);
 
@@ -444,7 +448,6 @@ class TicketController extends Controller
                 ]);
 
                 // Associazioni ticket-hardware
-                $hardwareFields = $ticketType->typeHardwareFormField();
                 $addedHardware = [];
                 foreach ($hardwareFields as $field) {
                     if (isset($request['messageData'][$field->field_label])) {
@@ -782,10 +785,13 @@ class TicketController extends Controller
             // }
 
             $slaveTicketToStore['messageData'] = array_merge($slaveTicketToStore['messageData'], $additionalInformationsForSlaveTickets);
+            $hardwareFields = $ticketType->typeHardwareFormField();
+
             TicketMessage::create([
                 'ticket_id' => $newSlaveTicket->id,
                 'user_id' => $user->id,
                 'message' => json_encode($slaveTicketToStore['messageData']),
+                'webform_metadata' => TicketWebformMetadata::fromMessageData($slaveTicketToStore['messageData'], $hardwareFields->pluck('field_label')),
                 // 'is_read' => 1
             ]);
 
@@ -797,7 +803,6 @@ class TicketController extends Controller
             ]);
 
             // Associazioni ticket-hardware
-            $hardwareFields = $ticketType->typeHardwareFormField();
             $addedHardware = [];
             foreach ($hardwareFields as $field) {
                 if (isset($slaveTicketToStore['messageData'][$field->field_label])) {

@@ -15,6 +15,11 @@ class TicketMessage extends Model
         'user_id',
         'message',
         'attachment',
+        'webform_metadata',
+    ];
+
+    protected $casts = [
+        'webform_metadata' => 'array',
     ];
 
     public function toSearchableArray()

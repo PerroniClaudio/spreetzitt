@@ -12,6 +12,7 @@ use App\Models\TicketMessage;
 use App\Models\TicketStage;
 use App\Models\TicketStatusUpdate;
 use App\Models\TicketType;
+use App\Support\TicketWebformMetadata;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Storage;
@@ -50,6 +51,7 @@ class TicketsImport implements ToCollection
             $ticketType = TicketType::find($formData->type_id);
             $group = $ticketType->groups->first();
             $groupId = $group ? $group->id : null;
+            $hardwareLabels = $ticketType->typeHardwareFormField()->pluck('field_label');
 
             $openTicketStageId = TicketStage::where('system_key', 'new')->value('id');
 
@@ -103,6 +105,7 @@ class TicketsImport implements ToCollection
                         'ticket_id' => $ticket->id,
                         'user_id' => $user->id,
                         'message' => json_encode($formData->messageData),
+                        'webform_metadata' => TicketWebformMetadata::fromMessageData($formData->messageData, $hardwareLabels),
                     ]);
 
                     TicketMessage::create([
@@ -215,6 +218,7 @@ class TicketsImport implements ToCollection
                         'ticket_id' => $ticket->id,
                         'user_id' => $user->id,
                         'message' => json_encode($formData->messageData),
+                        'webform_metadata' => TicketWebformMetadata::fromMessageData($formData->messageData, $hardwareLabels),
                     ]);
 
                     TicketMessage::create([

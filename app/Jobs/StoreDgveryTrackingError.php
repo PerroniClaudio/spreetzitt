@@ -6,6 +6,7 @@ use App\Models\Ticket;
 use App\Models\TicketMessage;
 use App\Models\TicketStage;
 use App\Models\TicketType;
+use App\Support\TicketWebformMetadata;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -65,6 +66,10 @@ class StoreDgveryTrackingError implements ShouldQueue
             'ticket_id' => $ticket->id,
             'user_id' => 12,
             'message' => $payload['webform'],
+            'webform_metadata' => TicketWebformMetadata::fromMessageData(
+                json_decode($payload['webform']),
+                $ticketType->typeHardwareFormField()->pluck('field_label'),
+            ),
         ]);
 
         TicketMessage::create([
