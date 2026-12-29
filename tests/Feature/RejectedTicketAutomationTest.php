@@ -58,3 +58,10 @@ it('preserves an existing time and leaves ordinary tickets without scheduling ap
     expect($ticket->actual_processing_time)->toBe(40)
         ->and((bool) $ticket->is_scheduling_time_approved)->toBeFalse();
 });
+
+it('rounds rejected ticket processing time up to five minutes', function () {
+    $ticket = rejectedAutomationTicket(['expected_processing_time' => 11]);
+    Ticket::withoutSyncingToSearch(fn () => $ticket->update(['is_rejected' => true]));
+
+    expect($ticket->refresh()->actual_processing_time)->toBe(15);
+});

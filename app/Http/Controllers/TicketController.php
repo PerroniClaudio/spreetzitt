@@ -1643,15 +1643,15 @@ class TicketController extends Controller
         if ($ticket->actual_processing_time != $fields['actual_processing_time']) {
             // Controlli vari sul tempo e poi aggiornamento dati e registrazione modifica.
 
-            // Il tempo deve essere maggiore o uguale a 0 e un multiplo di 10 minuti, anche per i ticket ancora aperti.
+            // Il tempo deve essere maggiore o uguale a 0 e un multiplo di 5 minuti, anche per i ticket ancora aperti.
             if ($fields['actual_processing_time'] < 0) {
                 return response([
                     'message' => 'Actual processing time must be greater than or equal to 0.',
                 ], 400);
             }
-            if ($fields['actual_processing_time'] % 10 != 0) {
+            if ($fields['actual_processing_time'] % 5 != 0) {
                 return response([
-                    'message' => 'Actual processing time must be a multiple of 10 minutes.',
+                    'message' => 'Actual processing time must be a multiple of 5 minutes.',
                 ], 400);
             }
 
@@ -1801,15 +1801,15 @@ class TicketController extends Controller
 
             if ($fields['isRejected'] && ! $fields['actualProcessingTime']) {
                 $fields['actualProcessingTime'] = $ticket->actual_processing_time
-                    ?: max(10, (int) (ceil(($ticketType->expected_processing_time ?? 0) / 10) * 10));
+                    ?: max(5, (int) (ceil(($ticketType->expected_processing_time ?? 0) / 5) * 5));
             }
 
             if ($fields['actualProcessingTime'] <= 0 || ($fields['actualProcessingTime'] < ($ticketType->expected_processing_time ?? 0))) {
                 abort(400, 'Actual processing time must be set and greater than or equal to the minimum processing time for this ticket type.');
             }
 
-            if ($fields['actualProcessingTime'] % 10 != 0) {
-                abort(400, 'Actual processing time must be a multiple of 10 minutes.');
+            if ($fields['actualProcessingTime'] % 5 != 0) {
+                abort(400, 'Actual processing time must be a multiple of 5 minutes.');
             }
         }
 

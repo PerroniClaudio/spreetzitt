@@ -112,7 +112,7 @@ class Ticket extends Model
                 $type = $ticket->ticketType;
                 if ($type && ! $type->is_master && ! $type->is_project && ! $ticket->actual_processing_time) {
                     $ticket->actual_processing_time = $ticket->getOriginal('actual_processing_time')
-                        ?: max(10, (int) (ceil(($type->expected_processing_time ?? 0) / 10) * 10));
+                        ?: max(5, (int) (ceil(($type->expected_processing_time ?? 0) / 5) * 5));
                 }
                 if ($type && $type->is_scheduling) {
                     $ticket->is_scheduling_time_approved = true;
