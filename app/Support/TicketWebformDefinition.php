@@ -4,6 +4,7 @@ namespace App\Support;
 
 use App\Models\TicketType;
 use Illuminate\Support\Collection;
+use Illuminate\Validation\ValidationException;
 
 class TicketWebformDefinition
 {
@@ -14,18 +15,38 @@ class TicketWebformDefinition
 
     public static function revision(Collection $fields): string
     {
-        $definition = $fields->map(fn ($field) => [
-            $field->getAttributes(),
-            $field->hardwareTypes->pluck('id')->sort()->values()->all(),
-        ])->all();
+        $definition = $fields->map(function ($field) {
+            $attributes = $field->getAttributes();
+            if ($field->limits === null) {
+                unset($attributes['limits']);
+            }
+
+            return [$attributes, $field->hardwareTypes->pluck('id')->sort()->values()->all()];
+        })->all();
 
         return hash('sha256', json_encode($definition, JSON_THROW_ON_ERROR));
     }
 
-    public static function ensureCurrent(TicketType $type, mixed $revision): void
+    public static function validateSubmission(TicketType $type, mixed $revision, mixed $messageData, string $path = 'messageData'): void
     {
-        if ($revision !== null && $revision !== self::revision(self::fields($type))) {
+        $fields = $revision === null ? $type->typeFormField()->whereNotNull('limits')->get() : self::fields($type);
+        if ($revision !== null && $revision !== self::revision($fields)) {
             abort(409, 'Il webform è cambiato durante la compilazione. Ricarica la pagina e ricontrolla i campi.');
+        }
+
+        $answers = is_array($messageData) || is_object($messageData) ? (array) $messageData : [];
+        $errors = [];
+
+        foreach ($fields as $field) {
+            $label = $field->field_label;
+            $violation = TicketWebformLimits::violation($field, $answers[$label] ?? null);
+            if ($violation !== null) {
+                $errors["$path.$label"] = "$label: $violation";
+            }
+        }
+
+        if ($errors !== []) {
+            throw ValidationException::withMessages($errors);
         }
     }
 }

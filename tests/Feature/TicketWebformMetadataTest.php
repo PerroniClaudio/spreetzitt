@@ -368,3 +368,68 @@ it('rejects outdated webforms in structured and massive openings', function () {
     ], ['Accept' => 'application/json'])->assertConflict();
     expect(Ticket::where('company_id', $this->company->id)->count())->toBe(0);
 });
+
+it('saves optional text, number and date limits and validates new ticket answers at their boundaries', function () {
+    $fieldDefaults = ['ticket_type_id' => $this->type->id, 'required' => false];
+    $configure = fn ($type, $label, $limits) => $this->postJson('/api/ticket-type-webform', $fieldDefaults + [
+        'field_type' => $type, 'field_label' => $label, 'limits' => $limits,
+    ]);
+
+    $configure('textarea', 'Testo', ['min_length' => 5, 'max_length' => 2])
+        ->assertUnprocessable()->assertJsonValidationErrors('limits.max_length');
+    $configure('date', 'Giorno', ['min_date' => '2026-02-29'])
+        ->assertUnprocessable()->assertJsonValidationErrors('limits.min_date');
+    $configure('number', 'Misura', ['max_value' => '1e999'])
+        ->assertUnprocessable()->assertJsonValidationErrors('limits.max_value');
+
+    $textId = $configure('textarea', 'Testo', ['min_length' => 2, 'max_length' => 3])
+        ->assertOk()->assertJsonPath('formField.limits.max_length', 3)->json('formField.id');
+    $configure('number', 'Misura', ['min_value' => 0, 'max_value' => 2.5])
+        ->assertOk()->assertJsonPath('formField.limits.min_value', 0);
+    $configure('date', 'Giorno', ['min_date' => '2027-01-10', 'max_date' => '2027-01-20'])->assertOk();
+
+    $this->patchJson("/api/ticket-type-webform/$textId", ['placeholder' => 'Annotazioni'])->assertOk()
+        ->assertJsonPath('formField.limits.min_length', 2);
+
+    $submit = fn ($answers) => $this->postJson('/api/ticket', array_replace($this->opening, ['messageData' => $answers]));
+    $submit(['Testo' => 'a', 'Misura' => '-0.1', 'Giorno' => '2027-01-09'])
+        ->assertUnprocessable()->assertJsonValidationErrors(['messageData.Testo', 'messageData.Misura', 'messageData.Giorno']);
+    $submit(['Testo' => 'abcd', 'Misura' => '2.51', 'Giorno' => '2027-01-21'])
+        ->assertUnprocessable()->assertJsonValidationErrors(['messageData.Testo', 'messageData.Misura', 'messageData.Giorno']);
+    $submit(['Misura' => 'non numerico', 'Giorno' => '2027-02-30'])
+        ->assertUnprocessable()->assertJsonValidationErrors(['messageData.Misura', 'messageData.Giorno']);
+    $submit(['Testo' => 'è🙂', 'Misura' => '0', 'Giorno' => '2027-01-10'])->assertCreated();
+    $submit(['Testo' => "è\r\n🙂", 'Misura' => '2.5', 'Giorno' => '2027-01-20'])->assertCreated();
+    $submit([])->assertCreated();
+
+    $this->patchJson("/api/ticket-type-webform/$textId", ['required' => true])->assertOk();
+    $submit([])->assertUnprocessable()->assertJsonValidationErrors('messageData.Testo');
+    $this->patchJson("/api/ticket-type-webform/$textId", ['field_type' => 'checkbox'])->assertOk()
+        ->assertJsonPath('formField.limits', null);
+});
+
+it('validates webform limits before creating structured and massive tickets', function () {
+    $this->postJson('/api/ticket-type-webform', [
+        'ticket_type_id' => $this->type->id,
+        'field_label' => 'Note',
+        'field_type' => 'text',
+        'required' => false,
+        'limits' => ['max_length' => 4],
+    ])->assertOk();
+    $masterType = $this->type->replicate();
+    $masterType->is_master = true;
+    $masterType->save();
+    $masterType->slaveTypes()->attach($this->type->id, ['is_required' => true]);
+    $opening = array_replace($this->opening, ['messageData' => ['Note' => 'Troppo lungo']]);
+
+    $this->postJson('/api/ticket', array_replace($this->opening, [
+        'type_id' => $masterType->id,
+        'messageData' => [],
+        'slaveTickets' => json_encode([$opening]),
+    ]))->assertUnprocessable()->assertJsonValidationErrors('slaveTickets.0.messageData.Note');
+    $this->post('/api/ticketmassive', [
+        'data' => json_encode($opening + ['merge_rows' => false, 'set_stage' => false]),
+        'file' => UploadedFile::fake()->createWithContent('import.csv', "Identificativo\nAUDIT-1\n"),
+    ], ['Accept' => 'application/json'])->assertUnprocessable()->assertJsonValidationErrors('messageData.Note');
+    expect(Ticket::where('company_id', $this->company->id)->count())->toBe(0);
+});

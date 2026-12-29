@@ -29,6 +29,11 @@ class TypeFormFields extends Model
         'include_no_type_property',
         'property_types_list',
         'hardware_accessory_include',
+        'limits',
+    ];
+
+    protected $casts = [
+        'limits' => 'array',
     ];
 
     protected static function booted(): void

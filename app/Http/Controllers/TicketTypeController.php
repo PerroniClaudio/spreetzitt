@@ -8,6 +8,7 @@ use App\Models\TicketType;
 use App\Models\TicketTypeCategory;
 use App\Models\TypeFormFields;
 use App\Support\TicketWebformDefinition;
+use App\Support\TicketWebformLimits;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -468,6 +469,9 @@ class TicketTypeController extends Controller
                 'hardware_types' => $field->hardwareTypes()->pluck('hardware_types.id')->all(),
                 'property_types' => $field->property_types,
             ]);
+            if ($request->field_type === $field->field_type) {
+                $request->mergeIfMissing(['limits' => $field->limits]);
+            }
 
             return response(['formField' => $this->saveFormField($request, $field)], 200);
         });
@@ -532,6 +536,7 @@ class TicketTypeController extends Controller
             'property_limit' => null,
             'include_no_type_property' => null,
         ]);
+        $field->limits = TicketWebformLimits::validatedConfiguration($field->field_type, $request->input('limits'));
         if ($field->field_type === 'checkbox') {
             $field->required = false;
         }

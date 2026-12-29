@@ -312,12 +312,15 @@ class TicketController extends Controller
                     abort(401, 'Unauthorized');
                 }
 
-                TicketWebformDefinition::ensureCurrent($ticketType, $request->input('webform_revision'));
-                foreach ($slaveTicketsRequest as $slave) {
-                    if (isset($slave['webform_revision'])) {
-                        $slaveType = TicketType::sharedLock()->findOrFail($slave['type_id']);
-                        TicketWebformDefinition::ensureCurrent($slaveType, $slave['webform_revision']);
-                    }
+                TicketWebformDefinition::validateSubmission($ticketType, $request->input('webform_revision'), $request->input('messageData'));
+                foreach ($slaveTicketsRequest as $index => $slave) {
+                    $slaveType = TicketType::sharedLock()->findOrFail($slave['type_id']);
+                    TicketWebformDefinition::validateSubmission(
+                        $slaveType,
+                        $slave['webform_revision'] ?? null,
+                        $slave['messageData'] ?? null,
+                        "slaveTickets.$index.messageData",
+                    );
                 }
 
                 $parent = null;
@@ -869,7 +872,7 @@ class TicketController extends Controller
             Excel::import(new TicketsImport($additionalData), $request->file('file'));
 
             return response()->json(['success' => true, 'message' => 'Importazione completata con successo.']);
-        } catch (HttpExceptionInterface $e) {
+        } catch (ValidationException | HttpExceptionInterface $e) {
             throw $e;
         } catch (\Exception $e) {
             return response()->json(['success' => false, 'message' => 'Errore durante l\'importazione.\\n\\n'.$e->getMessage()], 500);

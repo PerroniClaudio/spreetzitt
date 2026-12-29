@@ -47,7 +47,7 @@ class TicketsImport implements ToCollection
         // [id => id, text => 'ID ticket, richiesta o problema - tipo di ticket. identificativo']
         $brand_url = null;
         $ticketType = TicketType::sharedLock()->findOrFail($formData->type_id);
-        TicketWebformDefinition::ensureCurrent($ticketType, $formData->webform_revision ?? null);
+        TicketWebformDefinition::validateSubmission($ticketType, $formData->webform_revision ?? null, $formData->messageData ?? null);
 
         // Gestire qui le righe del file Excel
         try {
