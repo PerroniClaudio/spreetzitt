@@ -7,8 +7,12 @@ use App\Models\Ticket;
 use App\Models\TicketType;
 use App\Models\TicketTypeCategory;
 use App\Models\TypeFormFields;
+use App\Support\TicketWebformDefinition;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 
 class TicketTypeController extends Controller
 {
@@ -296,11 +300,17 @@ class TicketTypeController extends Controller
             ], 200);
         }
 
-        $ticketType = TicketType::where('id', $id)->first();
+        $ticketType = TicketType::findOrFail($id);
+        $fields = TicketWebformDefinition::fields($ticketType);
+        $slaves = $ticketType->slaveTypes()->with(['category', 'typeFormField.hardwareTypes:id'])->get();
+        foreach ($slaves as $slave) {
+            $slave->webform_revision = TicketWebformDefinition::revision($slave->typeFormField);
+        }
 
         return response([
-            'webform' => $ticketType->typeFormField,
-            'slaves_with_webforms' => $ticketType->slaveTypes()->with(['category', 'typeFormField'])->get(),
+            'webform' => $fields,
+            'webform_revision' => TicketWebformDefinition::revision($fields),
+            'slaves_with_webforms' => $slaves,
         ], 200);
     }
 
@@ -429,63 +439,143 @@ class TicketTypeController extends Controller
 
     public function createFormField(Request $request)
     {
-        $hardware_accessory_include_values = array_keys(config('app.hardware_accessory_include_values'));
+        abort_unless($request->user()->is_admin, 403);
+        $data = $request->validate(['ticket_type_id' => 'required|integer|exists:ticket_types,id']);
+        $request->mergeIfMissing(['field_name' => 'campo_'.Str::uuid()]);
 
-        $validated = $request->validate([
-            'ticket_type_id' => 'required',
-            'field_name' => 'required',
-            'field_type' => 'required',
-            'field_label' => 'required',
-            'required' => 'required',
-            'placeholder' => 'required',
-            'hardware_limit' => 'required_if:field_type,hardware|integer',
-            'include_no_type_hardware' => 'required_if:field_type,hardware|boolean',
-            'hardware_accessory_include' => 'required_if:field_type,hardware|string|in:'.implode(',', $hardware_accessory_include_values),
-            'hardware_types' => 'array|exists:hardware_types,id|nullable',
-            'property_limit' => 'required_if:field_type,property|integer',
-            'include_no_type_property' => 'required_if:field_type,property|boolean',
-            'property_types' => 'array|nullable',
+        return DB::transaction(function () use ($request, $data) {
+            $ticketType = TicketType::lockForUpdate()->findOrFail($data['ticket_type_id']);
+            $field = $ticketType->typeFormField()->make([
+                'order' => ($ticketType->typeFormField()->reorder()->max('order') ?? -1) + 1,
+            ]);
+
+            return response(['formField' => $this->saveFormField($request, $field)], 200);
+        });
+    }
+
+    public function updateFormField(Request $request, TypeFormFields $formField)
+    {
+        abort_unless($request->user()->is_admin, 403);
+
+        return DB::transaction(function () use ($request, $formField) {
+            $ticketType = TicketType::lockForUpdate()->findOrFail($formField->ticket_type_id);
+            $field = $ticketType->typeFormField()->findOrFail($formField->id);
+            $request->mergeIfMissing($field->only([
+                'field_name', 'field_label', 'field_type', 'required', 'options',
+                'hardware_limit', 'include_no_type_hardware', 'hardware_accessory_include',
+                'property_limit', 'include_no_type_property',
+            ]) + [
+                'hardware_types' => $field->hardwareTypes()->pluck('hardware_types.id')->all(),
+                'property_types' => $field->property_types,
+            ]);
+
+            return response(['formField' => $this->saveFormField($request, $field)], 200);
+        });
+    }
+
+    private function saveFormField(Request $request, TypeFormFields $field): TypeFormFields
+    {
+        $unique = fn ($column) => Rule::unique('type_form_fields', $column)
+            ->where('ticket_type_id', $field->ticket_type_id)->ignore($field->id);
+        $accessoryValues = array_keys(config('app.hardware_accessory_include_values', []));
+        $nameRules = ['required', 'string', 'max:255'];
+        $labelRules = ['required', 'string', 'max:255'];
+
+        if ($request->field_name !== $field->field_name) {
+            $nameRules = [...$nameRules, $unique('field_name'), 'not_in:description,form_warning'];
+        }
+        if ($request->field_label !== $field->field_label || $request->field_type !== $field->field_type) {
+            $labelRules = [
+                ...$labelRules,
+                $unique('field_label'),
+                'not_in:description,office,referer,referer_it,Identificativo,__proto__,constructor,prototype',
+                'regex:/^[^\[\]]+$/u',
+            ];
+        }
+
+        $data = $request->validate([
+            'field_name' => $nameRules,
+            'field_label' => $labelRules,
+            'field_type' => 'required|in:text,textarea,date,number,email,tel,url,checkbox,radio,select,hardware,property',
+            'required' => 'required|boolean',
+            'placeholder' => 'nullable|string|max:255',
+            'description' => 'sometimes|nullable|string|max:255',
+            'default_value' => 'sometimes|nullable|string|max:255',
+            'validation' => 'sometimes|nullable|string|max:255',
+            'validation_message' => 'sometimes|nullable|string|max:255',
+            'help_text' => 'sometimes|nullable|string|max:255',
+            'options' => 'exclude_unless:field_type,radio,select|required|string|max:1000',
+            'hardware_limit' => 'exclude_unless:field_type,hardware|required|integer|min:1|max:2147483647',
+            'include_no_type_hardware' => 'exclude_unless:field_type,hardware|required|boolean',
+            'hardware_accessory_include' => ['exclude_unless:field_type,hardware', 'required', Rule::in($accessoryValues)],
+            'hardware_types' => 'exclude_unless:field_type,hardware|nullable|array',
+            'hardware_types.*' => 'integer|distinct|exists:hardware_types,id',
+            'property_limit' => 'exclude_unless:field_type,property|required|integer|min:1|max:2147483647',
+            'include_no_type_property' => 'exclude_unless:field_type,property|required|boolean',
+            'property_types' => 'exclude_unless:field_type,property|nullable|array',
+            'property_types.*' => 'integer|distinct|between:1,5',
         ]);
 
-        $fillableFields = array_merge(
-            $request->only((new TypeFormFields)->getFillable())
-        );
-
-        $formField = TypeFormFields::create($fillableFields);
-
-        if ($request['field_type'] == 'hardware') {
-            $formField->hardwareTypes()->sync($validated['hardware_types']);
-            // $formField->load('hardwareTypes');
+        if (isset($data['options']) && ! array_filter(explode(';', $data['options']), fn ($option) => trim($option) !== '')) {
+            throw ValidationException::withMessages(['options' => 'Inserisci almeno un’opzione.']);
         }
 
-        if ($request['field_type'] == 'property') {
-            // Property types are stored as comma-separated values since they are fixed (1-5)
-            if (isset($validated['property_types']) && is_array($validated['property_types'])) {
-                $formField->property_types = $validated['property_types'];
-                $formField->save();
+        $hardwareTypes = $data['hardware_types'] ?? [];
+        $propertyTypes = $data['property_types'] ?? null;
+        unset($data['hardware_types'], $data['property_types']);
+
+        $field->fill($data + [
+            'options' => null,
+            'hardware_limit' => null,
+            'include_no_type_hardware' => false,
+            'hardware_accessory_include' => null,
+            'property_limit' => null,
+            'include_no_type_property' => null,
+        ]);
+        if ($field->field_type === 'checkbox') {
+            $field->required = false;
+        }
+        $field->property_types = $propertyTypes;
+        $field->save();
+        $field->hardwareTypes()->sync($hardwareTypes);
+
+        return $field->load('hardwareTypes:id');
+    }
+
+    public function reorderFormFields(Request $request, TicketType $ticketType)
+    {
+        abort_unless($request->user()->is_admin, 403);
+        $data = $request->validate([
+            'field_ids' => 'present|array',
+            'field_ids.*' => 'required|integer|distinct',
+        ]);
+
+        DB::transaction(function () use ($ticketType, $data) {
+            $lockedType = TicketType::lockForUpdate()->findOrFail($ticketType->id);
+            $existingIds = $lockedType->typeFormField()->pluck('id')->map(fn ($id) => (int) $id)->all();
+            $requestedIds = array_map('intval', array_values($data['field_ids']));
+
+            if (count($requestedIds) !== count($existingIds) || array_diff($requestedIds, $existingIds)) {
+                throw ValidationException::withMessages(['field_ids' => 'I campi del webform sono cambiati. Ricarica l’elenco e riprova.']);
             }
-        }
 
-        return response([
-            'formField' => $formField,
-        ], 200);
+            foreach ($requestedIds as $order => $id) {
+                $lockedType->typeFormField()->whereKey($id)->update(['order' => $order]);
+            }
+        });
+
+        return response()->noContent();
     }
 
     public function deleteFormField($formFieldId, Request $request)
     {
-        $user = $request->user();
+        abort_unless($request->user()->is_admin, 403);
 
-        if (! $user['is_admin']) {
-            return response(['message' => 'Unauthorized'], 401);
-        }
-
-        $formField = TypeFormFields::find($formFieldId);
-
-        if (! $formField) {
-            return response(['message' => 'Form field not found'], 404);
-        }
-
-        $formField->delete();
+        $field = TypeFormFields::findOrFail($formFieldId);
+        DB::transaction(function () use ($field) {
+            $ticketType = TicketType::lockForUpdate()->findOrFail($field->ticket_type_id);
+            $ticketType->typeFormField()->findOrFail($field->id)->delete();
+        });
 
         return response(['message' => 'Form field deleted successfully'], 200);
     }

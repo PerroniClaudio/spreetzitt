@@ -326,6 +326,8 @@ Route::middleware(['auth:sanctum', 'admin.or.company'])->group(function () {
     Route::post('/ticket-type', [App\Http\Controllers\TicketTypeController::class, 'store']);
     Route::post('/ticket-type-category', [App\Http\Controllers\TicketTypeController::class, 'storeCategory']);
     Route::post('/ticket-type-webform', [App\Http\Controllers\TicketTypeController::class, 'createFormField']);
+    Route::patch('/ticket-type-webform/{formField}', [App\Http\Controllers\TicketTypeController::class, 'updateFormField']);
+    Route::put('/ticket-type-webform/{ticketType}/order', [App\Http\Controllers\TicketTypeController::class, 'reorderFormFields']);
     Route::post('/ticket-type-webform/{formFieldId}/delete', [App\Http\Controllers\TicketTypeController::class, 'deleteFormField']);
     Route::post('/ticket-type-groups', [App\Http\Controllers\TicketTypeController::class, 'updateGroups']);
     Route::post('/ticket-type-groups/delete', [App\Http\Controllers\TicketTypeController::class, 'deleteGroups']);

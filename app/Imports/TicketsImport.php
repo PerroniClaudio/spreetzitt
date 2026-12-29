@@ -12,6 +12,7 @@ use App\Models\TicketMessage;
 use App\Models\TicketStage;
 use App\Models\TicketStatusUpdate;
 use App\Models\TicketType;
+use App\Support\TicketWebformDefinition;
 use App\Support\TicketWebformMetadata;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Mail;
@@ -45,10 +46,11 @@ class TicketsImport implements ToCollection
         $generatedTicketsInfo = []; // Per il messaggio informativo all'utente
         // [id => id, text => 'ID ticket, richiesta o problema - tipo di ticket. identificativo']
         $brand_url = null;
+        $ticketType = TicketType::sharedLock()->findOrFail($formData->type_id);
+        TicketWebformDefinition::ensureCurrent($ticketType, $formData->webform_revision ?? null);
 
         // Gestire qui le righe del file Excel
         try {
-            $ticketType = TicketType::find($formData->type_id);
             $group = $ticketType->groups->first();
             $groupId = $group ? $group->id : null;
             $hardwareLabels = $ticketType->typeHardwareFormField()->pluck('field_label');

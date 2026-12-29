@@ -6,6 +6,7 @@ use App\Jobs\GeneratePdfReport;
 use App\Models\Brand;
 use App\Models\Company;
 use App\Models\Hardware;
+use App\Models\HardwareType;
 use App\Models\Ticket;
 use App\Models\TicketMessage;
 use App\Models\TicketReportExport;
@@ -51,6 +52,7 @@ beforeEach(function () {
         'field_type' => 'hardware',
         'field_label' => 'PC interessati',
         'required' => false,
+        'hardware_limit' => 1,
         'hardware_accessory_include' => 'both',
     ]);
     $this->hardware = Hardware::create([
@@ -263,4 +265,106 @@ it('uses the saved hardware labels in ticket messages, reports and exports after
     Pdf::shouldReceive('output')->once()->andReturn('PDF');
     (new GeneratePdfReport($report))->handle();
     expect((bool) $report->fresh()->is_generated)->toBeTrue();
+});
+
+it('reorders only the fields of the selected type and appends new fields', function () {
+    $typeUrl = "/api/ticket-type-webform/{$this->type->id}";
+    $first = $this->type->typeFormField()->sole();
+    $second = $this->postJson('/api/ticket-type-webform', [
+        'ticket_type_id' => $this->type->id,
+        'field_label' => 'Note',
+        'field_type' => 'textarea',
+        'required' => false,
+    ])->assertOk()->json('formField.id');
+    $otherType = $this->type->replicate();
+    $otherType->save();
+    $foreign = $first->replicate(['ticket_type_id']);
+    $foreign->ticket_type_id = $otherType->id;
+    $foreign->save();
+
+    $this->getJson($typeUrl)->assertJsonPath('webform.0.id', $first->id)->assertJsonPath('webform.1.id', $second);
+    $this->putJson("$typeUrl/order", ['field_ids' => [$second, $foreign->id]])->assertUnprocessable();
+    $this->putJson("$typeUrl/order", ['field_ids' => [$second, $second]])->assertUnprocessable();
+    $this->putJson("$typeUrl/order", ['field_ids' => [$second, $first->id]])->assertNoContent();
+    $this->getJson($typeUrl)->assertJsonPath('webform.0.id', $second)->assertJsonPath('webform.1.id', $first->id);
+
+    $user = User::factory()->create(['is_admin' => false, 'is_superadmin' => false, 'password' => Hash::make('password')]);
+    $user->companies()->attach($this->company);
+    Sanctum::actingAs($user);
+    $this->patchJson("/api/ticket-type-webform/$second", ['field_label' => 'Rinominato'])->assertForbidden();
+    $this->putJson("$typeUrl/order", ['field_ids' => [$first->id, $second]])->assertForbidden();
+});
+
+it('updates field settings and preserves historical hardware when a field becomes an immobile or an option list', function () {
+    $field = $this->type->typeFormField()->sole();
+    $typeUrl = "/api/ticket-type-webform/{$this->type->id}";
+    $fieldUrl = "/api/ticket-type-webform/{$field->id}";
+    $hardwareType = HardwareType::create(['name' => fake()->uuid()]);
+
+    $this->patchJson($fieldUrl, [
+        'hardware_limit' => 3,
+        'hardware_types' => [$hardwareType->id],
+        'include_no_type_hardware' => false,
+        'hardware_accessory_include' => 'only_accessories',
+    ])->assertOk()->assertJsonPath('formField.hardware_types.0.id', $hardwareType->id);
+    $revision = $this->getJson($typeUrl)->assertOk()
+        ->assertJsonPath('webform.0.hardware_types.0.id', $hardwareType->id)->json('webform_revision');
+    $oldOpening = $this->opening + ['webform_revision' => $revision];
+    $ticketId = $this->postJson('/api/ticket', $oldOpening)->assertCreated()->json('ticket.id');
+
+    $this->patchJson($fieldUrl, [
+        'field_type' => 'property',
+        'field_label' => 'Immobile',
+        'property_limit' => 2,
+        'property_types' => [1, 3],
+        'include_no_type_property' => false,
+    ])->assertOk()->assertJsonPath('formField.property_types_list', '1,3');
+    expect($field->fresh()->hardwareTypes)->toBeEmpty()
+        ->and($field->fresh()->hardware_limit)->toBeNull();
+
+    $this->patchJson($fieldUrl, [
+        'field_type' => 'select',
+        'field_label' => 'Priorità richiesta',
+        'options' => 'Ordinaria;Urgente',
+        'required' => true,
+        'placeholder' => 'Seleziona',
+    ])->assertOk()->assertJsonPath('formField.options', 'Ordinaria;Urgente')
+        ->assertJsonPath('formField.property_types_list', null)
+        ->assertJsonPath('formField.property_limit', null)
+        ->assertJsonPath('formField.field_name', $field->field_name);
+
+    $this->postJson('/api/ticket', $oldOpening)->assertConflict();
+    $this->getJson("/api/ticket/{$ticketId}/report")->assertOk()
+        ->assertJsonPath('webform_data.PC interessati.0', fn ($value) => str_contains($value, 'Dell Latitude'));
+
+    $this->postJson('/api/ticket', array_replace($this->opening, [
+        'webform_revision' => $this->getJson($typeUrl)->json('webform_revision'),
+        'messageData' => ['Priorità richiesta' => 'Urgente'],
+    ]))->assertCreated();
+});
+
+it('rejects outdated webforms in structured and massive openings', function () {
+    $masterType = $this->type->replicate();
+    $masterType->is_master = true;
+    $masterType->save();
+    $masterType->slaveTypes()->attach($this->type->id, ['is_required' => true]);
+    $response = $this->getJson("/api/ticket-type-webform/{$masterType->id}")->assertOk();
+    $slaveRevision = $response->json('slaves_with_webforms.0.webform_revision');
+    expect($slaveRevision)->toBe($this->getJson("/api/ticket-type-webform/{$this->type->id}")->json('webform_revision'));
+
+    $field = $this->type->typeFormField()->sole();
+    $this->patchJson("/api/ticket-type-webform/{$field->id}", ['field_label' => 'Computer'])->assertOk();
+    $outdatedOpening = $this->opening + ['webform_revision' => $slaveRevision];
+
+    $this->postJson('/api/ticket', array_replace($this->opening, [
+        'type_id' => $masterType->id,
+        'webform_revision' => $response->json('webform_revision'),
+        'messageData' => [],
+        'slaveTickets' => json_encode([$outdatedOpening]),
+    ]))->assertConflict();
+    $this->post('/api/ticketmassive', [
+        'data' => json_encode($outdatedOpening + ['merge_rows' => false, 'set_stage' => false]),
+        'file' => UploadedFile::fake()->createWithContent('import.csv', "Identificativo\nAUDIT-1\n"),
+    ], ['Accept' => 'application/json'])->assertConflict();
+    expect(Ticket::where('company_id', $this->company->id)->count())->toBe(0);
 });

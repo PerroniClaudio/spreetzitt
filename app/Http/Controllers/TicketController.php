@@ -24,6 +24,7 @@ use App\Models\TicketStatusUpdate;
 use App\Models\TicketType;
 use App\Models\User;
 use App\Support\TicketReportAccess;
+use App\Support\TicketWebformDefinition;
 use App\Support\TicketWebformMetadata;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
@@ -260,7 +261,7 @@ class TicketController extends Controller
             $ticket = DB::transaction(function () use ($request, $fields, $user, $isOpenMailBlocked, $linkAction, $parentId, $reopenParentId) {
                 $newTicketStageId = TicketStage::where('system_key', 'new')->value('id');
                 $closedTicketStageId = TicketStage::where('system_key', 'closed')->value('id');
-                $ticketType = TicketType::findOrFail($fields['type_id']);
+                $ticketType = TicketType::sharedLock()->findOrFail($fields['type_id']);
                 $groupId = $ticketType->groups->first()?->id;
                 $companyId = $request->input('company') && $user->is_admin
                     ? $request->input('company')
@@ -309,6 +310,14 @@ class TicketController extends Controller
                 $selectedCompanyId = $this->getSelectedCompanyId($user);
                 if (! $user->is_admin && (! $selectedCompanyId || $selectedCompanyId != $ticketType->company_id)) {
                     abort(401, 'Unauthorized');
+                }
+
+                TicketWebformDefinition::ensureCurrent($ticketType, $request->input('webform_revision'));
+                foreach ($slaveTicketsRequest as $slave) {
+                    if (isset($slave['webform_revision'])) {
+                        $slaveType = TicketType::sharedLock()->findOrFail($slave['type_id']);
+                        TicketWebformDefinition::ensureCurrent($slaveType, $slave['webform_revision']);
+                    }
                 }
 
                 $parent = null;
@@ -634,13 +643,10 @@ class TicketController extends Controller
             $user = $masterTicket->user;
             $newTicketStageId = TicketStage::where('system_key', 'new')->value('id');
 
-            $ticketType = TicketType::find($slaveTicketToStore['type_id']);
+            $ticketType = TicketType::sharedLock()->findOrFail($slaveTicketToStore['type_id']);
             $group = $ticketType->groups->first();
             $groupId = $group ? $group->id : null;
 
-            if (! $ticketType) {
-                throw new \Exception('Tipo di ticket non trovato.'.$slaveTicketToStore['type_id']);
-            }
             if ($masterTicket->company_id != $ticketType->company_id) {
                 throw new \Exception('Il tipo di ticket non appartiene alla stessa compagnia del ticket master. Master: '.$masterTicket->company_id.' - Collegato: '.$ticketType->company_id);
             }
@@ -863,6 +869,8 @@ class TicketController extends Controller
             Excel::import(new TicketsImport($additionalData), $request->file('file'));
 
             return response()->json(['success' => true, 'message' => 'Importazione completata con successo.']);
+        } catch (HttpExceptionInterface $e) {
+            throw $e;
         } catch (\Exception $e) {
             return response()->json(['success' => false, 'message' => 'Errore durante l\'importazione.\\n\\n'.$e->getMessage()], 500);
         }

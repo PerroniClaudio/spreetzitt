@@ -48,7 +48,7 @@ class TicketType extends Model
 
     public function typeFormField()
     {
-        return $this->hasMany(TypeFormFields::class, 'ticket_type_id');
+        return $this->hasMany(TypeFormFields::class, 'ticket_type_id')->orderBy('order')->orderBy('id');
     }
 
     public function typeHardwareFormField()
