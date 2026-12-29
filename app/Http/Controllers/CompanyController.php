@@ -327,7 +327,7 @@ class CompanyController extends Controller
 
     public function ticketTypesExport(Company $company)
     {
-        $ticketTypes = $company->ticketTypes()->where('is_deleted', 0)->with('category')->get();
+        $ticketTypes = $company->ticketTypes()->with(['category', 'brand'])->get();
 
         $name = 'ticket_types_company_'.$company->name.'_'.time().'.xlsx';
 

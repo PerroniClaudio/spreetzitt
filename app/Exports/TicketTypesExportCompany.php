@@ -5,8 +5,12 @@ namespace App\Exports;
 use Illuminate\Support\Collection;
 use Maatwebsite\Excel\Concerns\FromCollection;
 use Maatwebsite\Excel\Concerns\WithHeadings;
+use Maatwebsite\Excel\Concerns\WithEvents;
+use Maatwebsite\Excel\Events\AfterSheet;
+use PhpOffice\PhpSpreadsheet\Cell\Coordinate;
+use PhpOffice\PhpSpreadsheet\Style\Fill;
 
-class TicketTypesExportCompany implements FromCollection, WithHeadings
+class TicketTypesExportCompany implements FromCollection, WithHeadings, WithEvents
 {
     protected $ticketTypes;
 
@@ -38,6 +42,7 @@ class TicketTypesExportCompany implements FromCollection, WithHeadings
                 'is_master' => isset($tt['is_master']) ? ($tt['is_master'] ? 'Si' : 'No') : (isset($tt->is_master) ? ($tt->is_master ? 'Si' : 'No') : ''),
                 'warning' => $tt['warning'] ?? $tt->warning ?? '',
                 'it_referer_limited' => isset($tt['it_referer_limited']) ? ($tt['it_referer_limited'] ? 'Si' : 'No') : (isset($tt->it_referer_limited) ? ($tt->it_referer_limited ? 'Si' : 'No') : ''),
+                'is_deleted' => data_get($tt, 'is_deleted') ? 'Sì' : 'No',
             ]);
         });
 
@@ -62,6 +67,24 @@ class TicketTypesExportCompany implements FromCollection, WithHeadings
             'È master',
             'Warning',
             'Limitato a Referente IT',
+            'Eliminato',
+        ];
+    }
+
+    public function registerEvents(): array
+    {
+        return [
+            AfterSheet::class => function (AfterSheet $event) {
+                $lastColumn = Coordinate::stringFromColumnIndex(count($this->headings()));
+                foreach ($this->ticketTypes->values() as $index => $ticketType) {
+                    if (data_get($ticketType, 'is_deleted')) {
+                        $row = $index + 2;
+                        $event->sheet->getDelegate()->getStyle("A{$row}:{$lastColumn}{$row}")
+                            ->getFill()->setFillType(Fill::FILL_SOLID)
+                            ->getStartColor()->setARGB('FFFFCCCC');
+                    }
+                }
+            },
         ];
     }
 }
