@@ -6,7 +6,7 @@ use Illuminate\Console\Command;
 use App\Models\Company;
 use App\Models\TicketType;
 use App\Mail\HourlyCostExpirationNotification;
-use Illuminate\Support\Facades\Mail;
+use App\Services\Email\TrackedEmail;
 use Carbon\Carbon;
 
 class TestHourlyCostExpiration extends Command
@@ -97,14 +97,14 @@ class TestHourlyCostExpiration extends Command
                 // Send notification
                 $this->info("Sending notification email to: {$toAddress}");
                 
-                Mail::to($toAddress)->send(new HourlyCostExpirationNotification(
+                TrackedEmail::enqueue($toAddress, new HourlyCostExpirationNotification(
                     $company, 
                     $expiringTicketTypes, 
                     $nullExpirationZeroPrice, 
                     $nullExpirationWithPrice
-                ));
+                ), 'hourly_cost_expiration_test', ['company_id' => $company->id]);
                 
-                $this->info("Email sent successfully for company: {$company->name}");
+                $this->info("Email queued for company: {$company->name}");
             }
 
             $this->info('Hourly cost expiration check completed successfully');

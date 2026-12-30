@@ -153,7 +153,7 @@ class TicketMessageController extends Controller
             }
         }
 
-        dispatch(new SendNewMessageEmail($ticket, $user, $ticket_message->message, $brand_url));
+        dispatch(new SendNewMessageEmail($ticket, $user, $ticket_message->message, $brand_url, $ticket_message->id))->afterCommit();
 
         return response([
             'ticket_message' => $ticket_message,

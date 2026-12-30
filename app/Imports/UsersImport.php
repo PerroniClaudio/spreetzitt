@@ -2,10 +2,11 @@
 
 namespace App\Imports;
 
-use App\Jobs\SendWelcomeEmail;
 use App\Models\ActivationToken;
 use App\Models\Company;
 use App\Models\User;
+use App\Models\UserImport;
+use App\Services\Email\TrackedEmail;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 use Maatwebsite\Excel\Concerns\ToModel;
@@ -25,7 +26,11 @@ class UsersImport implements ToModel, WithMultipleSheets
      */
     private array $allowedCompanyIds;
 
-    public function __construct(User $authUser)
+    public int $createdCount = 0;
+
+    public int $skippedCount = 0;
+
+    public function __construct(User $authUser, private ?UserImport $batch = null)
     {
         $this->allowedCompanyIds = $authUser->is_admin
             ? Company::query()->pluck('id')->all()
@@ -54,16 +59,23 @@ class UsersImport implements ToModel, WithMultipleSheets
             throw new \Exception('ID Azienda non autorizzato nel file di importazione.');
         }
 
-        $isPresent = User::where('email', $row[2])->first();
+        $email = trim((string) ($row[2] ?? ''));
+        if ($email === '' || strlen($email) > 254) {
+            throw new \InvalidArgumentException('Indirizzo email mancante o troppo lungo nel file di importazione.');
+        }
+
+        $isPresent = User::where('email', $email)->first();
 
         if ($isPresent) {
+            $this->skippedCount++;
+
             return null;
         }
 
         $newUser = User::create([
             'name' => $row[0],
             'surname' => $row[1],
-            'email' => $row[2],
+            'email' => $email,
             'is_company_admin' => strtolower($row[3]) == 'amministratore',
             // 'company_id' => $row[4],
             'phone' => $row[5] ?? null,
@@ -77,16 +89,15 @@ class UsersImport implements ToModel, WithMultipleSheets
             $newUser->companies()->attach($companyId);
         }
 
-        $activation_token = ActivationToken::create([
-            // 'token' => Hash::make(Str::random(32)),
-            'token' => Str::random(20).time(),
-            'uid' => $newUser['id'],
-            'status' => 0,
+        $token = ActivationToken::create([
+            'token' => Str::random(48),
+            'uid' => $newUser->id,
         ]);
 
-        // Inviare mail con url: frontendBaseUrl + /support/set-password/ + activation_token['token]
-        $url = env('FRONTEND_URL').'/support/set-password/'.$activation_token['token'];
-        dispatch(new SendWelcomeEmail($newUser, $url));
+        TrackedEmail::invitation($newUser, $token, $companyId, $this->batch?->id, $this->batch?->actor_id);
+        $this->createdCount++;
+
+        return null;
     }
 
     private function extractId(mixed $value): ?int

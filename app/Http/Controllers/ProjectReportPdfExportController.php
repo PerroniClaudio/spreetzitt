@@ -441,58 +441,13 @@ class ProjectReportPdfExportController extends Controller
 
     public function resendEmail(ProjectReportPdfExport $projectReportPdfExport)
     {
-        try {
-            $authUser = request()->user();
-            if ($authUser['is_admin'] != 1) {
-                return response([
-                    'message' => 'Unauthorized.',
-                ], 401);
-            }
+        abort_unless(request()->user()?->is_admin, 403);
 
-            // Verifica che il report sia stato generato
-            if (! $projectReportPdfExport->is_generated) {
-                return response([
-                    'message' => 'Cannot send email: report not generated yet or generation failed.',
-                    'report' => $projectReportPdfExport,
-                ], 422);
-            }
-
-            // Verifica che il report sia approvato per la fatturazione e che send_email sia true
-            if (! $projectReportPdfExport->is_approved_billing || ! $projectReportPdfExport->send_email) {
-                return response([
-                    'message' => 'Cannot send email: report is not approved for billing or email sending is disabled.',
-                    'report' => $projectReportPdfExport,
-                ], 422);
-            }
-
-            // Verifica che il file esista
-            $disk = FileUploadController::getStorageDisk();
-            $filePath = FileUploadController::storagePathPrefix().$projectReportPdfExport->file_path;
-            if (! Storage::disk($disk)->exists($filePath)) {
-                return response([
-                    'message' => 'Cannot send email: report file not found in storage.',
-                    'report' => $projectReportPdfExport,
-                ], 404);
-            }
-            
-            // Imposta lo stato a resend_requested
-            // Possibili valori: null, 'pending', 'sent', 'failed', 'resend_requested'
-            $projectReportPdfExport->email_status = 'resend_requested';
-            $projectReportPdfExport->save();
-            
-            // Dispatch del job per l'invio dell'email
-            dispatch(new \App\Jobs\SendProjectPdfReportUpdatedEmail($projectReportPdfExport));
-
-            return response([
-                'message' => 'Email resend scheduled successfully',
-                'report' => $projectReportPdfExport,
-            ], 200);
-        } catch (\Exception $e) {
-            return response([
-                'message' => 'Error resending the email',
-                'error' => $e->getMessage(),
-            ], 500);
-        }
+        return response()->json([
+            'message' => 'Apri Invii email per riprovare solo i recapiti falliti.',
+            'kind' => 'project_report',
+            'source_id' => $projectReportPdfExport->id,
+        ], 409);
     }
 
     /**

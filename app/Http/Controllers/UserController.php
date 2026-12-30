@@ -5,14 +5,16 @@ namespace App\Http\Controllers;
 use App\Exports\UserLogsExport;
 use App\Exports\UserTemplateExport;
 use App\Imports\UsersImport;
-use App\Jobs\SendWelcomeEmail;
 use App\Models\ActivationToken;
+use App\Models\UserImport;
+use App\Services\Email\TrackedEmail;
 use App\Models\Company;
 use App\Models\Supplier;
 use App\Models\Ticket;
 use App\Models\User;
 use App\Models\UserLog;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Hash;
@@ -42,7 +44,7 @@ class UserController extends Controller
         $fields = $request->validate([
             'company_id' => $requestUser['is_admin'] == 1 ? 'required|int' : 'nullable|int',
             'name' => 'required|string',
-            'email' => 'required|string',
+            'email' => 'required|email|max:254',
             'surname' => 'required|string',
         ]);
 
@@ -55,56 +57,54 @@ class UserController extends Controller
         }
 
         if ($requestUser['is_admin'] != 1) {
-            $fields['company_id'] = $requestUser->selectedCompany();
+            $fields['company_id'] = $requestUser->selectedCompany()?->id;
+            abort_unless($fields['company_id'], 422, 'Seleziona un’azienda.');
         }
 
-        // Se si modifica qualcosa da questo punto in poi bisogna modificare anche in UsersImport.php
-        $newUser = User::create([
-            // 'company_id' => $fields['company_id'],
-            'name' => $fields['name'],
-            'email' => $fields['email'],
-            'password' => Hash::make(Str::password()),
-            'surname' => $fields['surname'],
-            'phone' => $request['phone'] ?? null,
-            'city' => $request['city'] ?? null,
-            'zip_code' => $request['zip_code'] ?? null,
-            'address' => $request['address'] ?? null,
-            'is_company_admin' => $request['is_company_admin'] ?? 0,
-        ]);
+        $newUser = DB::transaction(function () use ($fields, $request, $requestUser) {
+            // Se si modifica qualcosa da questo punto in poi bisogna modificare anche in UsersImport.php
+            $newUser = User::create([
+                // 'company_id' => $fields['company_id'],
+                'name' => $fields['name'],
+                'email' => $fields['email'],
+                'password' => Hash::make(Str::password()),
+                'surname' => $fields['surname'],
+                'phone' => $request['phone'] ?? null,
+                'city' => $request['city'] ?? null,
+                'zip_code' => $request['zip_code'] ?? null,
+                'address' => $request['address'] ?? null,
+                'is_company_admin' => $request['is_company_admin'] ?? 0,
+            ]);
 
-        $newUser->companies()->attach($fields['company_id']);
+            $newUser->companies()->attach($fields['company_id']);
 
-        // Log creazione utente
-        UserLog::create([
-            'modified_by' => $requestUser->id,
-            'user_id' => $newUser->id,
-            'old_data' => null,
-            'new_data' => json_encode([
-                'name' => $newUser->name,
-                'surname' => $newUser->surname,
-                'email' => $newUser->email,
-                'phone' => $newUser->phone,
-                'is_company_admin' => $newUser->is_company_admin,
-                'companies' => $newUser->companies()->pluck('companies.id')->toArray(),
-            ]),
-            'log_subject' => 'user',
-            'log_type' => 'create',
-        ]);
+            // Log creazione utente
+            UserLog::create([
+                'modified_by' => $requestUser->id,
+                'user_id' => $newUser->id,
+                'old_data' => null,
+                'new_data' => json_encode([
+                    'name' => $newUser->name,
+                    'surname' => $newUser->surname,
+                    'email' => $newUser->email,
+                    'phone' => $newUser->phone,
+                    'is_company_admin' => $newUser->is_company_admin,
+                    'companies' => $newUser->companies()->pluck('companies.id')->toArray(),
+                ]),
+                'log_subject' => 'user',
+                'log_type' => 'create',
+            ]);
 
-        $activation_token = ActivationToken::create([
-            // 'token' => Hash::make(Str::random(32)),
-            'token' => Str::random(20).time(),
-            'uid' => $newUser['id'],
-            'status' => 0,
-        ]);
+            $token = ActivationToken::create([
+                'token' => Str::random(48),
+                'uid' => $newUser->id,
+            ]);
+            TrackedEmail::invitation($newUser, $token, (int) $fields['company_id'], actorId: $requestUser->id);
 
-        // Inviare mail con url: frontendBaseUrl + /support/set-password/ + activation_token['token]
-        $url = env('FRONTEND_URL').'/support/set-password/'.$activation_token['token'];
-        dispatch(new SendWelcomeEmail($newUser, $url));
+            return $newUser;
+        });
 
-        return response([
-            'user' => $newUser,
-        ], 201);
+        return response(['user' => $newUser], 201);
     }
 
     /**
@@ -185,14 +185,6 @@ class UserController extends Controller
             ], 401);
         }
 
-        // l'activation token nel db deve avere token, uid, status = 0
-        $token = ActivationToken::where('token', $request['token'])->first();
-        if ($token['uid'] != $user['id'] || $token['used'] != 0) {
-            return response([
-                'message' => 'Unauthorized',
-            ], 401);
-        }
-
         // Controllare se la password rispetta i requisiti e poi aggiornare la password dell'utente
         $password = $fields['password'];
         $pattern = "/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&.])[A-Za-z\d@$!%*?&.]{10,}$/";
@@ -203,21 +195,20 @@ class UserController extends Controller
             ], 400);
         }
 
-        $updated = $user->update([
-            'password' => Hash::make($fields['password']),
-            'email_verified_at' => date('Y-m-d H:i:s'),
-        ]);
+        DB::transaction(function () use ($user, $fields) {
+            $lockedUser = User::query()->lockForUpdate()->findOrFail($user->id);
+            $token = ActivationToken::where('token', $fields['token'])->lockForUpdate()->first();
+            abort_unless($token && (int) $token->uid === $lockedUser->id && ! $token->used &&
+                ! $lockedUser->is_deleted && $lockedUser->email === $fields['email'], 401, 'Unauthorized');
 
-        if (! $updated) {
-            return response([
-                'message' => 'Error',
-            ], 404);
-        }
+            $lockedUser->update([
+                'password' => Hash::make($fields['password']),
+                'email_verified_at' => now(),
+            ]);
+            $token->update(['used' => true]);
+        });
 
-        $token->update([
-            'used' => 1,
-        ]);
-
+        $user->refresh();
         Auth::login($user);
 
         return response([
@@ -764,7 +755,20 @@ class UserController extends Controller
             }
 
             try {
-                Excel::import(new UsersImport($authUser), $file);
+                $batch = DB::transaction(function () use ($authUser, $file) {
+                    $batch = UserImport::create([
+                        'actor_id' => $authUser->id,
+                        'company_id' => $authUser->is_admin ? null : $authUser->selectedCompany()?->id,
+                    ]);
+                    $import = new UsersImport($authUser, $batch);
+                    Excel::import($import, $file);
+                    $batch->update(['created_count' => $import->createdCount, 'skipped_count' => $import->skippedCount]);
+                    if ($import->createdCount > 0) {
+                        TrackedEmail::wake();
+                    }
+
+                    return $batch;
+                });
             } catch (\Exception $exception) {
                 return response([
                     'message' => 'Errore durante l\'importazione del file.',
@@ -775,6 +779,7 @@ class UserController extends Controller
 
         return response([
             'message' => 'Success',
+            'import' => $batch ?? null,
         ], 200);
     }
 

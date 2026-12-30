@@ -11,7 +11,7 @@ use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Mail;
+use App\Services\Email\TrackedEmail;
 
 class SendBillingReminders implements ShouldQueue
 {
@@ -44,7 +44,9 @@ class SendBillingReminders implements ShouldQueue
         foreach ($superadmins as $superadmin) {
             $mail = new BillingReminderMail($counters);
 
-            Mail::to($superadmin->email)->send($mail);
+            TrackedEmail::enqueue($superadmin->email, $mail, 'billing_reminder', [
+                'event_key' => $this->job?->uuid(),
+            ]);
         }
     }
 

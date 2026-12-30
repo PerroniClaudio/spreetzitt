@@ -2,6 +2,7 @@
 
 namespace App\Console;
 
+use App\Services\Email\ExchangeBounceInbox;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Foundation\Console\Kernel as ConsoleKernel;
 
@@ -12,6 +13,20 @@ class Kernel extends ConsoleKernel
      */
     protected function schedule(Schedule $schedule): void
     {
+        if (ExchangeBounceInbox::isConfigured()) {
+            $schedule->command('email:sync-exchange-bounces')
+                ->everyFiveMinutes()->onOneServer()->withoutOverlapping(4)->runInBackground();
+        }
+
+        $schedule->call(fn () => app(\App\Services\Email\EmailSender::class)->recover())
+            ->name('recover-email-deliveries')->everyMinute()->onOneServer();
+
+        $schedule->call(fn () => \App\Models\EmailDelivery::whereNotNull('payload')
+            ->whereNotIn('status', ['pending', 'retrying', 'sending'])
+            ->where('updated_at', '<', now()->subDays(config('email_delivery.payload_days')))
+            ->update(['payload' => null]))
+            ->name('purge-email-delivery-payloads')->daily()->onOneServer();
+
         // $schedule->command('inspire')->hourly();
 
         $schedule->job(new \App\Jobs\TicketStats)->everyFifteenMinutes()->onOneServer(); //ogni 15 min

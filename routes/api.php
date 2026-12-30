@@ -29,6 +29,8 @@ Route::get('/tenant-terms/public/category/{category}', [App\Http\Controllers\Ten
 
 // PUBLIC ROUTES
 
+Route::post('/mailjet/events', App\Http\Controllers\MailjetEventController::class);
+
 // Brand Routes
 Route::get('/brand/{brand}/logo', [BrandController::class, 'getLogo']);
 Route::get('/supplier/{supplier}/logo', [SupplierController::class, 'getLogo']);
@@ -53,6 +55,13 @@ Route::get('/app-version', [App\Http\Controllers\AppVersionController::class, 'g
 // AUTHENTICATION ROUTES
 
 Route::middleware(['auth:sanctum', 'admin.or.company'])->group(function () {
+
+    Route::get('/email-deliveries', [App\Http\Controllers\EmailDeliveryController::class, 'index']);
+    Route::get('/email-deliveries/imports', [App\Http\Controllers\EmailDeliveryController::class, 'imports']);
+    Route::get('/email-deliveries/summaries', [App\Http\Controllers\EmailDeliveryController::class, 'summaries']);
+    Route::get('/email-deliveries/{delivery}', [App\Http\Controllers\EmailDeliveryController::class, 'show'])->whereNumber('delivery');
+    Route::post('/email-deliveries/retry', [App\Http\Controllers\EmailDeliveryController::class, 'retry'])->middleware('throttle:10,1');
+    Route::post('/email-deliveries/{delivery}/resolve', [App\Http\Controllers\EmailDeliveryController::class, 'resolve'])->whereNumber('delivery');
 
     // User Routes
 

@@ -3,11 +3,11 @@
 namespace App\Models;
 
 // use Illuminate\Contracts\Auth\MustVerifyEmail;
-use App\Mail\OtpEmail;
+use App\Mail\AccountNotificationMail;
+use App\Services\Email\TrackedEmail;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Foundation\Auth\User as Authenticatable;
 use Illuminate\Notifications\Notifiable;
-use Illuminate\Support\Facades\Mail;
 use Laravel\Sanctum\HasApiTokens;
 
 class User extends Authenticatable
@@ -227,6 +227,24 @@ class User extends Authenticatable
     {
         return $this->belongsToMany(Software::class, 'software_user', 'user_id', 'software_id')
             ->withPivot('created_at', 'updated_at');
+    }
+
+    public function sendPasswordResetNotification($token)
+    {
+        TrackedEmail::enqueue($this->email, new AccountNotificationMail($this, $token), 'password_reset', [
+            'user_id' => $this->id,
+            'priority' => 0,
+            'expires_at' => now()->addMinutes(config('auth.passwords.users.expire')),
+        ]);
+    }
+
+    public function sendEmailVerificationNotification()
+    {
+        TrackedEmail::enqueue($this->email, new AccountNotificationMail($this), 'verification', [
+            'user_id' => $this->id,
+            'priority' => 1,
+            'expires_at' => now()->addHour(),
+        ]);
     }
 
     public function createOtp()

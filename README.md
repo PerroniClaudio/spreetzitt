@@ -503,3 +503,108 @@ php artisan route:list
 **Happy coding! ⚙️**
 
 _Backend completamente dockerizzato per Spreetzitt. Usa i comandi Make per un'esperienza di sviluppo fluida!_
+
+### Invii email
+
+Gli invii registrati usano la coda `default` e il processo Horizon esistente. Dopo
+la migrazione, il normale scheduler Laravel recupera ogni minuto eventuali invii
+rimasti in attesa. Su Laravel Cloud è necessario che lo scheduler dell'ambiente
+sia abilitato. In fase di rilascio, verificare in Horizon che un nuovo invito
+passi da «In coda» ad «Accettata dal provider».
+
+Per SMTP configurare un mailer diretto tramite `MAIL_MAILER=smtp`. Il limite
+applicativo condiviso parte da 25 messaggi al minuto e una connessione
+contemporanea. Le repliche devono usare lo stesso store Redis
+(`MAIL_DELIVERY_CACHE_STORE`). Se si usano alias diversi per lo stesso account,
+impostare anche un valore comune per `MAIL_DELIVERY_ACCOUNT`.
+
+Con Mailjet via SMTP, impostare `MAIL_DELIVERY_PROVIDER=mailjet`.
+Per aggiornare il recapito registrare gli eventi `sent`, `bounce` e `blocked`
+su `POST /api/mailjet/events` via HTTPS con autenticazione HTTP Basic, usando
+`MAILJET_WEBHOOK_USER` e `MAILJET_WEBHOOK_PASSWORD`. I dati cifrati necessari a ricostruire gli invii
+terminati vengono rimossi dopo `MAIL_DELIVERY_PAYLOAD_DAYS` giorni (30 di default).
+
+#### Mancati recapiti Exchange Online dalla sola casella di invio
+
+Per SMTP su Microsoft 365, Exchange Application RBAC consente di assegnare
+`Application Mail.Read` in sola lettura a una casella. La piattaforma legge la
+Posta in arrivo della casella che riceve i rapporti di mancato recapito (NDR)
+per gli invii SMTP. Il ruolo permette di leggere anche gli altri messaggi di
+quella casella, quindi usare una casella dedicata alla piattaforma. Se il
+mittente SMTP è un alias o se ci sono regole di posta, verificare che gli NDR
+originali arrivino effettivamente nella Posta in arrivo monitorata.
+
+1. In Microsoft Entra, registrare una nuova app a tenant singolo dedicata al
+   backend e lasciare vuoto l'URI di reindirizzamento. Annotare **ID directory
+   (tenant)** e **ID applicazione (client)**. In **Applicazioni aziendali**,
+   aprire la relativa app e annotare il suo **ID oggetto**. In **Certificati e
+   segreti**, creare un segreto client e conservare il **valore**.
+2. Lasciare l'app senza autorizzazioni API in Entra. Il ruolo di lettura si
+   assegna solo in Exchange Online. Un permesso Graph a livello di tenant,
+   come `Mail.Read`, si sommerebbe al ruolo e consentirebbe di leggere altre
+   caselle. Usare un’app separata da quella del login.
+3. Eseguire i comandi seguenti con un account amministrativo di Exchange
+   Online e il modulo PowerShell `ExchangeOnlineManagement`. Come indirizzi
+   usare la casella della piattaforma e un'altra casella esistente per il
+   controllo dello scope.
+
+   ```powershell
+   Connect-ExchangeOnline
+   $appId = '<ID applicazione (client)>'
+   $servicePrincipalId = '<ID oggetto da Applicazioni aziendali>'
+   $mailbox = 'notifiche@example.com'
+   $otherMailbox = 'altra-casella@example.com'
+   $scope = 'Piattaforma - Casella notifiche'
+   $mailboxId = (Get-EXOMailbox -Identity $mailbox -ErrorAction Stop).ExternalDirectoryObjectId
+   if (-not $mailboxId) { throw 'ID oggetto della casella non trovato' }
+   $filter = "ExternalDirectoryObjectId -eq '$mailboxId'"
+   Get-Recipient -Filter $filter
+
+   New-ServicePrincipal -AppId $appId -ObjectId $servicePrincipalId -DisplayName 'Piattaforma - Mancati recapiti'
+   New-ManagementScope -Name $scope -RecipientRestrictionFilter $filter
+   New-ManagementRoleAssignment -Name 'Piattaforma - Lettura mancati recapiti' -App $servicePrincipalId -Role 'Application Mail.Read' -CustomResourceScope $scope
+
+   Test-ServicePrincipalAuthorization -Identity $servicePrincipalId -Resource $mailbox
+   Test-ServicePrincipalAuthorization -Identity $servicePrincipalId -Resource $otherMailbox
+   $mailboxId
+   ```
+
+   `Get-Recipient` deve mostrare una sola casella. Verificare che il ruolo
+   risulti `InScope=True` per quella della piattaforma e `InScope=False` per
+   l'altra. La verifica PowerShell riguarda i ruoli Exchange. Controllare anche
+   che l'app sia priva di grant globali in Entra prima di inserire il segreto
+   nel backend. La propagazione delle autorizzazioni Graph può richiedere
+   da 30 minuti a due ore. [Documentazione Microsoft su Exchange Application RBAC](https://learn.microsoft.com/en-us/exchange/permissions-exo/application-rbac).
+
+4. Impostare le variabili solo nel backend Laravel Cloud. Per
+   `EXCHANGE_BOUNCE_MAILBOX` usare l'ID oggetto della casella
+   stampato da PowerShell oppure il suo UPN.
+
+   ```dotenv
+   EXCHANGE_BOUNCE_TENANT_ID="<ID directory del tenant>"
+   EXCHANGE_BOUNCE_CLIENT_ID="<ID applicazione (client)>"
+   EXCHANGE_BOUNCE_CLIENT_SECRET="<valore del segreto>"
+   EXCHANGE_BOUNCE_MAILBOX="<ID oggetto della casella>"
+   ```
+
+Dopo la migrazione, lo scheduler esistente controlla la Posta in arrivo
+ogni cinque minuti e riprende dall'ultima pagina completata. Alla prima esecuzione o
+quando Graph invalida il cursore, la ricerca parte dagli ultimi sette giorni.
+Senza configurazione completa, il controllo resta disattivato. Per una prova,
+usare un indirizzo inesistente su un dominio esterno di test. Verificare che
+Exchange accetti l'invio SMTP e che il rifiuto successivo generi un NDR nella
+Posta in arrivo. Si può eseguire manualmente
+`php artisan email:sync-exchange-bounces` per eseguire un ciclo di controllo. Per gli
+errori di accesso o di rete consultare nei log il messaggio
+`Exchange bounce inbox temporarily unavailable`.
+
+L'esito passa a «Mancato recapito» solo se la notifica contiene un errore
+definitivo e si associa al Message-ID e al destinatario di un tentativo SMTP
+corrente privo di esito definitivo. Il codice `5.1.1` o `5.1.10` indica un
+indirizzo inesistente. La piattaforma conserva il codice sintetico e l'esito
+del destinatario. Una mail senza NDR resta «Accettata dal provider» se SMTP
+l'aveva accettata. I rifiuti restituiti direttamente via SMTP, incluso il
+`432`, continuano a essere registrati al momento dell'invio.
+
+Gli amministratori della piattaforma possono registrare un esito verificato
+manualmente per il singolo destinatario in «Invii email».

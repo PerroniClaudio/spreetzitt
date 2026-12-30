@@ -10,7 +10,7 @@ use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
-use Illuminate\Support\Facades\Mail;
+use App\Services\Email\TrackedEmail;
 
 class SendUpdateEmail implements ShouldQueue
 {
@@ -46,13 +46,13 @@ class SendUpdateEmail implements ShouldQueue
         $company = $ticket->company;
         $ticketType = $ticket->ticketType;
         $category = $ticketType->category;
-        $link = env('FRONTEND_URL').'/support/admin/ticket/'.$ticket->id;
-        $mail = env('MAIL_TO_ADDRESS');
+        $link = config('app.frontend_url').'/support/admin/ticket/'.$ticket->id;
+        $mail = config('mail.to_address');
         $handler = $ticket->handler;
         $sentEmails = [];
         // Inviarla anche a tutti i membri del gruppo?
         $this->sendEmailOnce($sentEmails, $mail, function (string $email) use ($ticket, $company, $ticketType, $category, $link, $user): void {
-            Mail::to($email)->send(new UpdateEmail($ticket, $company, $ticketType, $category, $link, $this->update, $user, $this->isAutomatic));
+            TrackedEmail::ticket($email, new UpdateEmail($ticket, $company, $ticketType, $category, $link, $this->update, $user, $this->isAutomatic), $this->update->ticket, 'ticket_update', $this->update->id);
         });
 
         // Per il gestore
@@ -62,11 +62,11 @@ class SendUpdateEmail implements ShouldQueue
                 // Inviare mail di assegnazione ticket, altrimenti mail di update
                 if ($this->update->type == 'assign') {
                     $this->sendEmailOnce($sentEmails, $handler->email, function (string $email) use ($ticket, $company, $ticketType, $category, $link, $user): void {
-                        Mail::to($email)->send(new AssignToUserEmail($ticket, $company, $ticketType, $category, $link, $this->update, $user));
+                        TrackedEmail::ticket($email, new AssignToUserEmail($ticket, $company, $ticketType, $category, $link, $this->update, $user), $this->update->ticket, 'ticket_update', $this->update->id);
                     });
                 } else {
                     $this->sendEmailOnce($sentEmails, $handler->email, function (string $email) use ($ticket, $company, $ticketType, $category, $link, $user): void {
-                        Mail::to($email)->send(new UpdateEmail($ticket, $company, $ticketType, $category, $link, $this->update, $user));
+                        TrackedEmail::ticket($email, new UpdateEmail($ticket, $company, $ticketType, $category, $link, $this->update, $user), $this->update->ticket, 'ticket_update', $this->update->id);
                     });
                 }
             }

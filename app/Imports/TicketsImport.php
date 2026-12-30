@@ -15,13 +15,15 @@ use App\Models\TicketType;
 use App\Support\TicketWebformDefinition;
 use App\Support\TicketWebformMetadata;
 use Illuminate\Support\Collection;
-use Illuminate\Support\Facades\Mail;
+use App\Mail\PlainTrackedEmail;
 use Illuminate\Support\Facades\Storage;
 use Maatwebsite\Excel\Concerns\ToCollection;
 use Maatwebsite\Excel\Facades\Excel;
 
 class TicketsImport implements ToCollection
 {
+    public ?PlainTrackedEmail $failureMessage = null;
+
     protected $additionalData;
 
     public function __construct($additionalData)
@@ -286,18 +288,13 @@ class TicketsImport implements ToCollection
                 }
             }
 
-            dispatch(new SendOpenMassiveTicketEmail($generatedTicketsInfo, $brand_url));
+            dispatch(new SendOpenMassiveTicketEmail($generatedTicketsInfo, $brand_url))->afterCommit();
 
         } catch (\Exception $e) {
             $mailSubject = 'Errore generazione ticket';
             $mailContent = implode("\n\n", $generatedTicketsError)."\n\n".$e->getMessage();
 
-            // Questo dovrà poi andare nel suo file apposito
-            // Send email to user
-            Mail::raw($mailContent, function ($message) use ($user, $mailSubject) {
-                $message->to($user->email)
-                    ->subject($mailSubject);
-            });
+            $this->failureMessage = new PlainTrackedEmail($mailSubject, $mailContent);
 
             throw $e;
         }

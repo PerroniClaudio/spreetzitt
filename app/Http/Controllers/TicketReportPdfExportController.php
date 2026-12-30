@@ -403,59 +403,13 @@ class TicketReportPdfExportController extends Controller
 
     public function resendEmail(TicketReportPdfExport $ticketReportPdfExport)
     {
-        try {
-            $authUser = request()->user();
-            if ($authUser['is_admin'] != 1) {
-                return response([
-                    'message' => 'Unauthorized.',
-                ], 401);
-            }
+        abort_unless(request()->user()?->is_admin, 403);
 
-            // Verifica che il report sia stato generato
-            if (! $ticketReportPdfExport->is_generated) {
-                return response([
-                    'message' => 'Cannot send email: report not generated yet or generation failed.',
-                    'report' => $ticketReportPdfExport,
-                ], 422);
-            }
-
-            // Verifica che il report sia approvato per la fatturazione e che send_email sia true
-            if (! $ticketReportPdfExport->is_approved_billing || ! $ticketReportPdfExport->send_email) {
-                return response([
-                    'message' => 'Cannot send email: report is not approved for billing or email sending is disabled.',
-                    'report' => $ticketReportPdfExport,
-                ], 422);
-            }
-
-            $filePath = FileUploadController::storagePathPrefix().$ticketReportPdfExport->file_path;
-            // Verifica che il file esista
-            $disk = FileUploadController::getStorageDisk();
-            // if (! Storage::disk($disk)->exists($ticketReportPdfExport->file_path)) {
-            if (! Storage::disk($disk)->exists($filePath)) {
-                return response([
-                    'message' => 'Cannot send email: report file not found in storage.',
-                    'report' => $ticketReportPdfExport,
-                ], 404);
-            }
-            
-            // Imposta lo stato a resend_requested
-            // Possibili valori: null, 'pending', 'sent', 'failed', 'resend_requested'
-            $ticketReportPdfExport->email_status = 'resend_requested';
-            $ticketReportPdfExport->save();
-            
-            // Dispatch del job per l'invio dell'email
-            dispatch(new \App\Jobs\SendPdfReportUpdatedEmail($ticketReportPdfExport));
-
-            return response([
-                'message' => 'Email resend scheduled successfully',
-                'report' => $ticketReportPdfExport,
-            ], 200);
-        } catch (\Exception $e) {
-            return response([
-                'message' => 'Error resending the email',
-                'error' => $e->getMessage(),
-            ], 500);
-        }
+        return response()->json([
+            'message' => 'Apri Invii email per riprovare solo i recapiti falliti.',
+            'kind' => 'ticket_report',
+            'source_id' => $ticketReportPdfExport->id,
+        ], 409);
     }
 
     /**

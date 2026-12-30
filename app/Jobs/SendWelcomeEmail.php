@@ -2,13 +2,13 @@
 
 namespace App\Jobs;
 
-use App\Mail\WelcomeEmail;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
-use Illuminate\Support\Facades\Mail;
+use App\Models\ActivationToken;
+use App\Services\Email\TrackedEmail;
 
 class SendWelcomeEmail implements ShouldQueue
 {
@@ -23,7 +23,6 @@ class SendWelcomeEmail implements ShouldQueue
      */
     public function __construct($user, $url)
     {
-        //
         $this->user = $user;
         $this->url = $url;
     }
@@ -33,7 +32,12 @@ class SendWelcomeEmail implements ShouldQueue
      */
     public function handle(): void
     {
-        //
-        Mail::to($this->user->email)->send(new WelcomeEmail($this->user, $this->url));
+        $companyIds = $this->user->companies()->limit(2)->pluck('companies.id');
+        $token = ActivationToken::where('uid', $this->user->id)
+            ->where('token', basename($this->url))->first();
+
+        if ($token) {
+            TrackedEmail::invitation($this->user, $token, $companyIds->count() === 1 ? $companyIds->first() : null);
+        }
     }
 }

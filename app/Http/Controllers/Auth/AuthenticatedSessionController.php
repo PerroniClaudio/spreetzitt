@@ -14,7 +14,7 @@ use Illuminate\Http\Response;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Mail;
+use App\Services\Email\TrackedEmail;
 
 class AuthenticatedSessionController extends Controller
 {
@@ -232,9 +232,9 @@ class AuthenticatedSessionController extends Controller
 
             if ($adminEmail) {
                 try {
-                    Mail::to($adminEmail)->send(new SecurityAlert($email, $failedAttempts, $recentAttempts));
+                    TrackedEmail::enqueue($adminEmail, new SecurityAlert($email, $failedAttempts, $recentAttempts), 'security_alert', ['priority' => 1]);
 
-                    Log::info('Mail di sicurezza inviata per multipli tentativi falliti', [
+                    Log::info('Mail di sicurezza accodata per multipli tentativi falliti', [
                         'email' => $email,
                         'total_attempts' => $recentAttempts,
                         'admin_email' => $adminEmail,

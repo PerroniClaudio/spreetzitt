@@ -10,7 +10,7 @@ use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
-use Illuminate\Support\Facades\Mail;
+use App\Services\Email\TrackedEmail;
 use Illuminate\Support\Facades\Log;
 use Carbon\Carbon;
 
@@ -115,16 +115,22 @@ class CheckHourlyCostExpiration implements ShouldQueue
 
                 if ($expiringTicketTypes->isNotEmpty()) {
                     // Invia email per questa azienda
-                    Mail::to($mailToAddress)->send(
+                    TrackedEmail::enqueue(
+                        $mailToAddress,
                         new HourlyCostExpirationNotification(
                             $company, 
                             $expiringTicketTypes, 
                             $nullExpirationZeroPrice, 
                             $nullExpirationWithPrice
-                        )
+                        ),
+                        'hourly_cost_expiration',
+                        [
+                            'company_id' => $company->id,
+                            'event_key' => $this->job ? $this->job->uuid().':'.$company->id : null,
+                        ],
                     );
 
-                    Log::channel('stderr')->info("Inviata notifica scadenza costi orari per azienda: {$company->name} ({$expiringTicketTypes->count()} tipi di ticket)");
+                    Log::channel('stderr')->info("Registrata notifica scadenza costi orari per azienda: {$company->name} ({$expiringTicketTypes->count()} tipi di ticket)");
                 }
             }
 

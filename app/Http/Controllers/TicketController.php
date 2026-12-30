@@ -868,14 +868,21 @@ class TicketController extends Controller
         $additionalData['user'] = $user;
         $additionalData['formData'] = $data;
 
+        $import = new TicketsImport($additionalData);
         try {
-            Excel::import(new TicketsImport($additionalData), $request->file('file'));
+            Excel::import($import, $request->file('file'));
 
             return response()->json(['success' => true, 'message' => 'Importazione completata con successo.']);
-        } catch (ValidationException | HttpExceptionInterface $e) {
-            throw $e;
         } catch (\Exception $e) {
-            return response()->json(['success' => false, 'message' => 'Errore durante l\'importazione.\\n\\n'.$e->getMessage()], 500);
+            if ($import->failureMessage) {
+                rescue(fn () => \App\Services\Email\TrackedEmail::enqueue($user->email, $import->failureMessage, 'tickets_import_error'));
+            }
+
+            if ($e instanceof ValidationException || $e instanceof HttpExceptionInterface) {
+                throw $e;
+            }
+
+            return response()->json(['success' => false, 'message' => 'Errore durante l\'importazione.\n\n'.$e->getMessage()], 500);
         }
     }
 
@@ -1876,13 +1883,13 @@ class TicketController extends Controller
             rescue(fn () => dispatch(new SendUpdateEmail($update)));
 
             if ($fields['sendMail'] ?? false) {
-                rescue(fn () => dispatch(new SendCloseTicketEmail($ticket, $fields['message'], $ticket->brandUrl())));
+                rescue(fn () => dispatch(new SendCloseTicketEmail($ticket, $fields['message'], $ticket->brandUrl(), false, $update->id)));
             }
 
             if ($fields['sendToDataOwner'] ?? false) {
-                rescue(function () use ($ticket, $fields) {
+                rescue(function () use ($ticket, $fields, $update) {
                     if (filter_var($ticket->company->data_owner_email, FILTER_VALIDATE_EMAIL)) {
-                        dispatch(new SendCloseTicketEmail($ticket, $fields['message'], $ticket->brandUrl(), true));
+                        dispatch(new SendCloseTicketEmail($ticket, $fields['message'], $ticket->brandUrl(), true, $update->id));
                     }
                 });
             }

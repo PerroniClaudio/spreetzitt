@@ -8,7 +8,7 @@ use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
-use Illuminate\Support\Facades\Mail;
+use App\Services\Email\TrackedEmail;
 
 class PlatformActivity implements ShouldQueue
 {
@@ -29,13 +29,11 @@ class PlatformActivity implements ShouldQueue
     {
         //
         $tickets = Ticket::where('status', '!=', 7)->with('company', 'ticketType')->orderBy('created_at', 'desc')->get();
-        $supportMail = env('MAIL_TO_ADDRESS');
-        Mail::to($supportMail)->send(new \App\Mail\PlatformActivityMail($tickets));
-
-        // Hardcodate
-        Mail::to('p.massafra@ifortech.com')->send(new \App\Mail\PlatformActivityMail($tickets));
-        // Mail::to('a.fumagalli@ifortech.com')->send(new \App\Mail\PlatformActivityMail($tickets));
-        Mail::to('e.salsano@ifortech.com')->send(new \App\Mail\PlatformActivityMail($tickets));
-        Mail::to('c.perroni@ifortech.com')->send(new \App\Mail\PlatformActivityMail($tickets));
+        $supportMail = config('mail.to_address');
+        foreach (array_unique(array_filter([$supportMail, 'p.massafra@ifortech.com', 'e.salsano@ifortech.com', 'c.perroni@ifortech.com'])) as $recipient) {
+            TrackedEmail::enqueue($recipient, new \App\Mail\PlatformActivityMail($tickets), 'platform_activity', [
+                'event_key' => $this->job?->uuid(),
+            ]);
+        }
     }
 }
