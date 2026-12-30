@@ -280,19 +280,14 @@ class TicketController extends Controller
                 // Controlli per operazione strutturata
                 $slaveTicketsRequest = collect();
                 if ($ticketType->is_master == 1) {
-
-                    $slaveTypes = $ticketType->slaveTypes();
-
                     $decodedSlaveTickets = $request->slaveTickets ? json_decode($request->slaveTickets, true) : [];
                     $slaveTicketsRequest = collect($decodedSlaveTickets);
+                    $requiredSlaveIds = $ticketType->slaveTypes()->wherePivot('is_required', 1)->pluck('ticket_types.id');
+                    $missingRequiredSlaves = $requiredSlaveIds->diff($slaveTicketsRequest->pluck('type_id'));
 
-                    if (
-                        ! isset($request->slaveTickets) ||
-                        ($slaveTypes->wherePivot('is_required', 1)->pluck('ticket_types.id')->diff($slaveTicketsRequest->pluck('type_id'))->count() > 0)
-                    ) {
+                    if (! isset($request->slaveTickets) || $missingRequiredSlaves->isNotEmpty()) {
                         abort(400, 'Dati mancanti o incompleti per i ticket collegati. '
-                            .$slaveTypes->wherePivot('is_required', 1)->pluck('id')->diff($slaveTicketsRequest->pluck('type_id'))->count()
-                            .' di '.$slaveTypes->wherePivot('is_required', 1)->count());
+                            .$missingRequiredSlaves->count().' di '.$requiredSlaveIds->count());
                     }
                 }
 

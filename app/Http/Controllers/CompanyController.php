@@ -12,6 +12,7 @@ use App\Models\Supplier;
 use App\Models\TicketType;
 use App\Models\User;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Maatwebsite\Excel\Facades\Excel;
 
@@ -336,23 +337,42 @@ class CompanyController extends Controller
 
     public function ticketTypesDuplicate(Company $host, Company $guest)
     {
-        $copyCompanyId = $guest->id;
-        $pasteCompanyId = $host->id;
-        $res = '';
-        $oldTypes = TicketType::where('company_id', $copyCompanyId)->get();
-        foreach ($oldTypes as $type) {
-            $newType = $type->replicate()->fill(['company_id' => $pasteCompanyId]);
-            $newType->save();
-            $newType->groups()->sync($type->groups->pluck('id'));
-            $formFields = $type->typeFormField;
-            $res .= 'Tipo: '.$newType->id.' - '.$newType->name.'<br>';
-            foreach ($formFields as $field) {
-                $field->replicate()->fill(['ticket_type_id' => $newType->id])->save();
+        $details = DB::transaction(function () use ($host, $guest) {
+            $sourceTypes = $guest->ticketTypes()->with(['groups:id', 'typeFormField', 'slaveTypes:id'])->get();
+            $copies = [];
+            $details = '';
+
+            foreach ($sourceTypes as $type) {
+                $copy = $type->replicate()->unsetRelations()->fill(['company_id' => $host->id]);
+                $copy->save();
+                $copy->groups()->sync($type->groups->modelKeys());
+
+                foreach ($type->typeFormField as $field) {
+                    $field->replicate()->fill(['ticket_type_id' => $copy->id])->save();
+                }
+
+                $copies[$type->id] = $copy;
+                $details .= 'Tipo: '.$copy->id.' - '.$copy->name.'<br>';
             }
-        }
+
+            foreach ($sourceTypes as $type) {
+                $linkedCopies = [];
+                foreach ($type->slaveTypes as $slave) {
+                    if (isset($copies[$slave->id])) {
+                        $linkedCopies[$copies[$slave->id]->id] = ['is_required' => $slave->pivot->is_required];
+                    }
+                }
+
+                if ($linkedCopies !== []) {
+                    $copies[$type->id]->slaveTypes()->attach($linkedCopies);
+                }
+            }
+
+            return $details;
+        });
 
         return response([
-            'message' => 'Import completato. '.$res,
+            'message' => 'Import completato. '.$details,
         ], 200);
     }
 
