@@ -379,7 +379,8 @@ Route::middleware(['auth:sanctum', 'admin.or.company'])->group(function () {
     Route::get('/ticket-pdf-report/{ticketReportPdfExport}/resend-email', [App\Http\Controllers\TicketReportPdfExportController::class, 'resendEmail']);
     Route::post('/ticket-pdf-report/regenerate/', [App\Http\Controllers\TicketReportPdfExportController::class, 'regenerate']);
     Route::delete('/ticket-pdf-report/delete/{ticketReportPdfExport}', [App\Http\Controllers\TicketReportPdfExportController::class, 'destroy']);
-    Route::post('/ticket-pdf-report/{ticketReportPdfExport}/finalize', [App\Http\Controllers\FinalizePdfReportController::class, 'ticket']);
+    Route::post('/ticket-pdf-report/{ticketReportPdfExport}/finalize', [App\Http\Controllers\PdfReportVersionController::class, 'finalizeTicket']);
+    Route::post('/ticket-pdf-report/{ticketReportPdfExport}/generate-preview', [App\Http\Controllers\PdfReportVersionController::class, 'previewTicket']);
     Route::post('/ticket-pdf-report/export', [App\Http\Controllers\TicketReportPdfExportController::class, 'storePdfExport']);
     Route::get('/ticket-pdf-report/list/{company}', [App\Http\Controllers\TicketReportPdfExportController::class, 'pdfCompany']);
     Route::get('/approved-ticket-pdf-report/list/{company}', [App\Http\Controllers\TicketReportPdfExportController::class, 'approvedPdfCompany']);
@@ -394,7 +395,8 @@ Route::middleware(['auth:sanctum', 'admin.or.company'])->group(function () {
     Route::get('/project-pdf-report/{projectReportPdfExport}/resend-email', [App\Http\Controllers\ProjectReportPdfExportController::class, 'resendEmail']);
     Route::post('/project-pdf-report/regenerate/', [App\Http\Controllers\ProjectReportPdfExportController::class, 'regenerate']);
     Route::delete('/project-pdf-report/delete/{projectReportPdfExport}', [App\Http\Controllers\ProjectReportPdfExportController::class, 'destroy']);
-    Route::post('/project-pdf-report/{projectReportPdfExport}/finalize', [App\Http\Controllers\FinalizePdfReportController::class, 'project']);
+    Route::post('/project-pdf-report/{projectReportPdfExport}/finalize', [App\Http\Controllers\PdfReportVersionController::class, 'finalizeProject']);
+    Route::post('/project-pdf-report/{projectReportPdfExport}/generate-preview', [App\Http\Controllers\PdfReportVersionController::class, 'previewProject']);
     Route::post('/project-pdf-report/export', [App\Http\Controllers\ProjectReportPdfExportController::class, 'storeProjectPdfExport']);
     Route::get('/project-pdf-report/list/{project}', [App\Http\Controllers\ProjectReportPdfExportController::class, 'pdfProject']);
     Route::get('/approved-project-pdf-report/list/{project}', [App\Http\Controllers\ProjectReportPdfExportController::class, 'approvedProjectPdf']);

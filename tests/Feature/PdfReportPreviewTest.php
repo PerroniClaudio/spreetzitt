@@ -148,9 +148,9 @@ it('generates a draft before billing validation and rechecks it for the linked f
     $this->postJson("$api/regenerate", ['id' => $previewId])->assertConflict();
     $this->postJson("$api/update", ['id' => $previewId, 'is_approved_billing' => true])->assertUnprocessable();
 
-    Pdf::shouldReceive('output')->twice()->andReturn('%PDF-1.7');
-    Pdf::shouldReceive('setOptions')->twice();
-    Pdf::shouldReceive('loadView')->once()->with($view, Mockery::on(fn ($data) => $data['is_preview'] === true))->andReturnSelf();
+    Pdf::shouldReceive('output')->times(3)->andReturn('%PDF-1.7');
+    Pdf::shouldReceive('setOptions')->times(3);
+    Pdf::shouldReceive('loadView')->twice()->with($view, Mockery::on(fn ($data) => $data['is_preview'] === true))->andReturnSelf();
     Pdf::shouldReceive('loadView')->once()->with($view, Mockery::on(fn ($data) => $data['is_preview'] === false))->andReturnSelf();
     $previewJob = Bus::dispatched($job)->sole();
     try {
@@ -196,6 +196,33 @@ it('generates a draft before billing validation and rechecks it for the linked f
     }
     Storage::disk('local')->assertMissing('reports-test/'.$final->file_path);
 
+    $standaloneId = $this->postJson("$api/export", $params)->assertOk()->json('report.id');
+    $this->postJson("$api/$standaloneId/generate-preview")->assertUnprocessable();
+    $standaloneJob = Bus::dispatched($job)->last();
+    try {
+        $standaloneJob->handle();
+        $this->fail('The standalone final job should reject a ticket with billing validation pending.');
+    } catch (Exception $error) {
+        expect($error->getMessage())->toContain('non ha la validazione fatturabilità');
+        $standaloneJob->failed($error);
+    }
+
+    $fallbackPreviewId = $this->postJson("$api/$standaloneId/generate-preview", ['end_date' => '2025-02-01'])
+        ->assertAccepted()->assertJsonPath('report.is_preview', true)->json('report.id');
+    $this->postJson("$api/$standaloneId/generate-preview")->assertOk()
+        ->assertJsonPath('report.id', $fallbackPreviewId);
+    Bus::assertDispatchedTimes($job, 5);
+    Bus::dispatched($job)->last()->handle();
+
+    $standalone = $model::findOrFail($standaloneId);
+    $fallbackPreview = $model::findOrFail($fallbackPreviewId);
+    expect((bool) $standalone->is_failed)->toBeTrue()
+        ->and($standalone->preview_id)->toBe($fallbackPreviewId)
+        ->and($fallbackPreview->only(['company_id', 'project_id', 'start_date', 'end_date', 'optional_parameters']))
+        ->toEqual($standalone->only(['company_id', 'project_id', 'start_date', 'end_date', 'optional_parameters']));
+    Storage::disk('local')->assertExists('reports-test/'.$fallbackPreview->file_path);
+    $this->postJson("$api/$fallbackPreviewId/finalize")->assertOk()->assertJsonPath('report.id', $standaloneId);
+
     DB::table('tickets')->where('id', $ticketId)->update(['is_billing_validated' => true]);
     $this->postJson("$api/regenerate", ['id' => $finalId])->assertOk();
     Bus::dispatched($job)->last()->handle();
@@ -207,6 +234,7 @@ it('generates a draft before billing validation and rechecks it for the linked f
     Sanctum::actingAs($companyAdmin);
     $this->postJson("$api/export", $params + ['is_preview' => true])->assertForbidden();
     $this->postJson("$api/$previewId/finalize")->assertForbidden();
+    $this->postJson("$api/$standaloneId/generate-preview")->assertForbidden();
     $this->postJson("$api/regenerate", ['id' => $previewId])->assertUnauthorized();
     $this->getJson("$api/preview/$previewId")->assertForbidden();
     $this->getJson("$api/download/$previewId")->assertForbidden();
