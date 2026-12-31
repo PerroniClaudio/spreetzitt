@@ -4,11 +4,13 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class ProjectReportPdfExport extends Model
 {
     protected $fillable = [
         'file_name',
+        'is_preview',
         'file_path',
         'start_date',
         'end_date',
@@ -71,6 +73,15 @@ class ProjectReportPdfExport extends Model
         }
 
         return $identificationString;
+    }
+
+    protected $casts = [
+        'is_preview' => 'boolean',
+    ];
+
+    public function finalReport(): HasOne
+    {
+        return $this->hasOne(self::class, 'preview_id');
     }
 
     public function company()

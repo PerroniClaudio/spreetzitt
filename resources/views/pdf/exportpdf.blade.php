@@ -32,6 +32,10 @@
             Report attività eseguite
         </h1>
 
+        @if ($is_preview ?? false)
+            <p style="color: #9a3412; font-weight: bold;">ANTEPRIMA · Dati di fatturabilità provvisori</p>
+        @endif
+
         <div class="card">
             <h2 class="main-header" style="font-family: 'DejaVu Sans'; font-size:1rem;line-height: 1;margin-bottom: 0.5rem;">
                 {{ $company ? (is_array($company) ? $company['name'] : $company->name) : 'Azienda non selezionata' }}</h2>

@@ -54,7 +54,7 @@ class ReportEmail
 
     private static function isAvailable(TicketReportPdfExport|ProjectReportPdfExport $report): bool
     {
-        return $report->is_generated && $report->is_approved_billing && $report->send_email && $report->file_path &&
+        return ! $report->is_preview && $report->is_generated && $report->is_approved_billing && $report->send_email && $report->file_path &&
             Storage::disk(FileUploadController::getStorageDisk())
                 ->exists(FileUploadController::storagePathPrefix().$report->file_path);
     }

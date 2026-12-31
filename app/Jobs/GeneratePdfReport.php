@@ -216,7 +216,7 @@ class GeneratePdfReport implements ShouldQueue
 
                         continue;
                     }
-                    if ($ticket->is_billing_validated != true) {
+                    if (! $report->is_preview && $ticket->is_billing_validated != true) {
                         $loadErrorsOnly = true;
                         $errorsString .= '- #'.$ticket->id.' non ha la validazione fatturabilità.';
 
@@ -1629,6 +1629,7 @@ class GeneratePdfReport implements ShouldQueue
             $data = [
                 'tickets' => $reduced_tickets,
                 'title' => 'Esportazione tickets',
+                'is_preview' => $report->is_preview,
                 'date_from' => $report->start_date ? \Carbon\Carbon::createFromFormat('Y-m-d', $report->start_date) : now()->subMonth(),
                 'date_to' => $report->end_date ? \Carbon\Carbon::createFromFormat('Y-m-d', $report->end_date) : now(),
                 'company' => $company ? $company : (object) ['name' => 'Azienda non specificata'],
@@ -1692,7 +1693,10 @@ class GeneratePdfReport implements ShouldQueue
             }
 
             $disk = \App\Http\Controllers\FileUploadController::getStorageDisk();
-            Storage::disk($disk)->put(\App\Http\Controllers\FileUploadController::storagePathPrefix().$report->file_path, $pdf->output());
+            $filePath = \App\Http\Controllers\FileUploadController::storagePathPrefix().$report->file_path;
+            if (! Storage::disk($disk)->put($filePath, $pdf->output())) {
+                throw new Exception('PDF storage failed');
+            }
 
             // Se ci mette troppo tempo potremmo rispondere ok alla creazione del report e generarlo tramite un job, che quando ha fatto aggiorna il report
 
@@ -1728,6 +1732,14 @@ class GeneratePdfReport implements ShouldQueue
                 throw $e;
             }
         }
+    }
+
+    public function failed(\Throwable $exception): void
+    {
+        $this->report->update([
+            'is_failed' => true,
+            'error_message' => \Illuminate\Support\Str::limit($exception->getMessage(), 500),
+        ]);
     }
 
     private function getColorShades($number = 1, $random = false, $fromDarker = true, $fromLighter = false, $shadeColor = 'red')

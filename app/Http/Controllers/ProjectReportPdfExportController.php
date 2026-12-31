@@ -6,8 +6,10 @@ use App\Jobs\GeneratePdfProjectReport;
 use App\Models\Company;
 use App\Models\ProjectReportPdfExport;
 use App\Models\Ticket;
+use App\Support\PdfReportGeneration;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 
 class ProjectReportPdfExportController extends Controller
 {
@@ -32,7 +34,7 @@ class ProjectReportPdfExportController extends Controller
         }
 
         $reports = ProjectReportPdfExport::where('company_id', $company->id)
-            // ->where('is_generated', true)
+            ->withExists('finalReport')
             ->orderBy('start_date', 'DESC')
             ->get();
 
@@ -51,7 +53,7 @@ class ProjectReportPdfExportController extends Controller
         }
 
         $reports = ProjectReportPdfExport::where('project_id', $project->id)
-            // ->where('is_generated', true)
+            ->withExists('finalReport')
             ->orderBy('start_date', 'DESC')
             ->get();
 
@@ -82,6 +84,7 @@ class ProjectReportPdfExportController extends Controller
         $reports = ProjectReportPdfExport::where('project_id', $project->id)
             ->where('company_id', $project->company_id)
             ->where('is_approved_billing', true)
+            ->where('is_preview', false)
             ->orderBy('start_date', 'DESC')
             ->get();
 
@@ -97,6 +100,10 @@ class ProjectReportPdfExportController extends Controller
      */
     public function storeProjectPdfExport(Request $request)
     {
+
+        $request->validate(['is_preview' => 'sometimes|boolean']);
+        $isPreview = $request->boolean('is_preview');
+        abort_if($isPreview && ! $request->user()->is_admin, 403);
 
         try {
             $user = $request->user();
@@ -169,7 +176,12 @@ class ProjectReportPdfExportController extends Controller
 
             $name = time().'_'.$companyName.'_'.$request->start_date.'_'.$request->end_date.'_'.$optionalParamsText.'.pdf';
 
+            if ($isPreview) {
+                $name = 'anteprima_'.Str::uuid().'_'.$name;
+            }
+
             $report = ProjectReportPdfExport::create([
+                'is_preview' => $isPreview,
                 'company_id' => $company->id,
                 'project_id' => $request->project_id,
                 'file_name' => $name,
@@ -180,7 +192,7 @@ class ProjectReportPdfExportController extends Controller
                 'user_id' => $user->id,
             ]);
 
-            dispatch(new GeneratePdfProjectReport($report));
+            PdfReportGeneration::dispatch($report);
 
             return response([
                 'message' => 'Report creato con successo',
@@ -201,6 +213,8 @@ class ProjectReportPdfExportController extends Controller
     {
 
         $user = $request->user();
+        abort_if($projectReportPdfExport->is_preview && ! $user->is_admin, 403);
+
         if ($user['is_admin'] != 1) {
             // non è admin
             if ($user['is_company_admin'] != 1) {
@@ -230,7 +244,7 @@ class ProjectReportPdfExportController extends Controller
 
         // Verifica se il file esiste effettivamente nel storage
         $disk = FileUploadController::getStorageDisk();
-        if (! Storage::disk($disk)->exists($projectReportPdfExport->file_path)) {
+        if (! Storage::disk($disk)->exists(FileUploadController::storagePathPrefix().$projectReportPdfExport->file_path)) {
             return response([
                 'message' => 'Report file not found in storage.',
                 'file_path' => $projectReportPdfExport->file_path,
@@ -252,6 +266,8 @@ class ProjectReportPdfExportController extends Controller
     {
 
         $user = $request->user();
+        abort_if($projectReportPdfExport->is_preview && ! $user->is_admin, 403);
+
         // il controllo è così perchè altrimenti stefano che è sia admin che company admin non può scaricare i report
         // perchè se è company admin controllava sempre il company_id, che nel suo caso può essere diverso essendo comunque admin.
         if ($user['is_admin'] != 1) {
@@ -311,7 +327,10 @@ class ProjectReportPdfExportController extends Controller
      */
     private function generatedSignedUrlForFile($path)
     {
-        return FileUploadController::generateSignedUrlForFile($path);
+        return FileUploadController::generateSignedUrlForFile(
+            FileUploadController::storagePathPrefix().$path,
+            addStoragePrefix: false,
+        );
     }
 
     /**
@@ -354,6 +373,10 @@ class ProjectReportPdfExportController extends Controller
                 return response([
                     'message' => 'Report not found',
                 ], 404);
+            }
+
+            if ($projectReportPdfExport->is_preview || ($projectReportPdfExport->preview_id && ! $projectReportPdfExport->is_generated)) {
+                return response()->json(['message' => 'Serve un report definitivo generato per modificare l’approvazione.'], 422);
             }
 
             // Verifico se il report è stato approvato (quindi collegabile alle fatture tramite il suo identificativo)
@@ -476,24 +499,31 @@ class ProjectReportPdfExportController extends Controller
                 ], 401);
             }
 
-            // Cancello il file dal bucket
-            if ($projectReportPdfExport->is_generated) {
-                $filePath = $projectReportPdfExport->file_path;
-                $disk = FileUploadController::getStorageDisk();
-                if (Storage::disk($disk)->exists($filePath)) {
-                    Storage::disk($disk)->delete($filePath);
-                }
-            }
-
-            // Imposta come non generato e cancella il messaggio di errore
-            $projectReportPdfExport->update([
+            $reset = [
                 'is_generated' => false,
                 'error_message' => null,
                 'is_failed' => false,
-            ]);
+            ];
 
-            // Dispatch per rigenerarlo
-            dispatch(new GeneratePdfProjectReport($projectReportPdfExport, true));
+            if ($projectReportPdfExport->is_preview || $projectReportPdfExport->preview_id) {
+                $claimed = $projectReportPdfExport->newQuery()->whereKey($projectReportPdfExport->id)
+                    ->where('is_approved_billing', false)
+                    ->where(fn ($query) => $query->where('is_generated', true)->orWhere('is_failed', true))
+                    ->update($reset);
+                if (! $claimed) {
+                    return response()->json(['message' => 'Il report è in corso di generazione o è già stato approvato.'], 409);
+                }
+            } else {
+                if ($projectReportPdfExport->is_generated) {
+                    $filePath = FileUploadController::storagePathPrefix().$projectReportPdfExport->file_path;
+                    Storage::disk(FileUploadController::getStorageDisk())->delete($filePath);
+                }
+
+                $projectReportPdfExport->update($reset);
+            }
+
+            $projectReportPdfExport->refresh();
+            PdfReportGeneration::dispatch($projectReportPdfExport, true);
 
             return response([
                 'message' => 'The report is scheduled to be regenerated',
@@ -525,6 +555,11 @@ class ProjectReportPdfExportController extends Controller
                     'message' => 'Report not found',
                 ], 404);
             }
+            if (($projectReportPdfExport->is_preview || $projectReportPdfExport->preview_id)
+                && ! $projectReportPdfExport->is_generated && ! $projectReportPdfExport->is_failed) {
+                return response()->json(['message' => 'Il report è in corso di generazione.'], 409);
+            }
+
             // Verifico se il report è stato approvato (quindi collegabile alle fatture tramite il suo identificativo)
             if ($projectReportPdfExport->is_approved_billing == 1) {
                 return response([
@@ -532,8 +567,8 @@ class ProjectReportPdfExportController extends Controller
                 ], 401);
             }
             // Cancello il file dal bucket
-            if ($projectReportPdfExport->is_generated) {
-                $filePath = $projectReportPdfExport->file_path;
+            if ($projectReportPdfExport->is_generated || $projectReportPdfExport->is_preview || $projectReportPdfExport->preview_id) {
+                $filePath = FileUploadController::storagePathPrefix().$projectReportPdfExport->file_path;
                 $disk = FileUploadController::getStorageDisk();
                 if (Storage::disk($disk)->exists($filePath)) {
                     Storage::disk($disk)->delete($filePath);
@@ -575,6 +610,10 @@ class ProjectReportPdfExportController extends Controller
                 return response([
                     'message' => 'Report not found',
                 ], 404);
+            }
+
+            if ($projectReportPdfExport->is_preview) {
+                return response()->json(['message' => 'Azione disponibile per i report definitivi.'], 422);
             }
 
             if($projectReportPdfExport->is_approved_billing) {

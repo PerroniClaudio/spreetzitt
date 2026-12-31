@@ -108,8 +108,8 @@ class GeneratePdfProjectReport implements ShouldQueue
             $errorsString = '';
 
             // Controllo validità dati per tutti i ticket
-            $errorsString .= $this->validateTicketsData($selectedPeriodTickets);
-            $errorsString .= $this->validateTicketsData($beforePeriodTickets);
+            $errorsString .= $this->validateTicketsData($selectedPeriodTickets, (bool) $report->is_preview);
+            $errorsString .= $this->validateTicketsData($beforePeriodTickets, (bool) $report->is_preview);
 
             // Se ci sono errori di validazione, interrompi la generazione
             if (! empty($errorsString)) {
@@ -569,6 +569,7 @@ class GeneratePdfProjectReport implements ShouldQueue
 
             // === STRUTTURA DATI FINALE ===
             $reportData = [
+                'is_preview' => $report->is_preview,
                 'report_info' => [
                     'start_date' => \Carbon\Carbon::parse($report->start_date)->format('d/m/Y'),
                     'end_date' => \Carbon\Carbon::parse($report->end_date)->format('d/m/Y'),
@@ -598,7 +599,10 @@ class GeneratePdfProjectReport implements ShouldQueue
             }
 
             $disk = \App\Http\Controllers\FileUploadController::getStorageDisk();
-            Storage::disk($disk)->put(\App\Http\Controllers\FileUploadController::storagePathPrefix().$report->file_path, $pdf->output());
+            $filePath = \App\Http\Controllers\FileUploadController::storagePathPrefix().$report->file_path;
+            if (! Storage::disk($disk)->put($filePath, $pdf->output())) {
+                throw new Exception('PDF storage failed');
+            }
 
             // Se ci mette troppo tempo potremmo rispondere ok alla creazione del report e generarlo tramite un job, che quando ha fatto aggiorna il report
 
@@ -618,12 +622,6 @@ class GeneratePdfProjectReport implements ShouldQueue
             Log::info('Project report generated successfully', ['report_id' => $this->report->id, 'file_path' => $report->file_path]);
 
         } catch (\Exception $e) {
-            // Gestione errori
-            $this->report->update([
-                'is_failed' => true,
-                'error_message' => $e->getMessage(),
-            ]);
-
             Log::error('Project report generation failed', [
                 'report_id' => $this->report->id,
                 'error' => $e->getMessage(),
@@ -673,7 +671,7 @@ class GeneratePdfProjectReport implements ShouldQueue
     /**
      * Valida i dati dei ticket e restituisce una stringa con gli errori trovati
      */
-    private function validateTicketsData($tickets): string
+    private function validateTicketsData($tickets, bool $isPreview): string
     {
         $errorsString = '';
 
@@ -692,7 +690,7 @@ class GeneratePdfProjectReport implements ShouldQueue
                 $errorsString .= '- #'.$ticket->id.' non ha il flag di fatturabilità. ';
             }
 
-            if ($ticket->is_billing_validated != true) {
+            if (! $isPreview && $ticket->is_billing_validated != true) {
                 $errorsString .= '- #'.$ticket->id.' non ha la validazione fatturabilità. ';
             }
 

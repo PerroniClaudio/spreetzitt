@@ -5,8 +5,10 @@ namespace App\Http\Controllers;
 use App\Jobs\GeneratePdfReport;
 use App\Models\Company;
 use App\Models\TicketReportPdfExport;
+use App\Support\PdfReportGeneration;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 
 class TicketReportPdfExportController extends Controller
 {
@@ -31,7 +33,7 @@ class TicketReportPdfExportController extends Controller
         }
 
         $reports = TicketReportPdfExport::where('company_id', $company->id)
-            // ->where('is_generated', true)
+            ->withExists('finalReport')
             ->orderBy('start_date', 'DESC')
             ->get();
 
@@ -53,7 +55,7 @@ class TicketReportPdfExportController extends Controller
         }
 
         $reports = TicketReportPdfExport::whereNull('company_id')
-            // ->where('is_generated', true)
+            ->withExists('finalReport')
             ->orderBy('start_date', 'DESC')
             ->get();
 
@@ -78,6 +80,7 @@ class TicketReportPdfExportController extends Controller
                 'company_id' => $company->id,
                 'is_approved_billing' => true,
             ])
+            ->where('is_preview', false)
             ->orderBy('start_date', 'DESC')
             ->get();
 
@@ -93,6 +96,10 @@ class TicketReportPdfExportController extends Controller
      */
     public function storePdfExport(Request $request)
     {
+
+        $request->validate(['is_preview' => 'sometimes|boolean']);
+        $isPreview = $request->boolean('is_preview');
+        abort_if($isPreview && ! $request->user()->is_admin, 403);
 
         try {
             $user = $request->user();
@@ -162,7 +169,12 @@ class TicketReportPdfExportController extends Controller
 
             // $file =  Excel::store(new TicketsExport($company, $request->start_date, $request->end_date), 'exports/' . $request->company_id . '/' . $name, 'gcs');
 
+            if ($isPreview) {
+                $name = 'anteprima_'.Str::uuid().'_'.$name;
+            }
+
             $report = TicketReportPdfExport::create([
+                'is_preview' => $isPreview,
                 'company_id' => $company->id,
                 'file_name' => $name,
                 'file_path' => 'pdf_exports/'.$request->company_id.'/'.$name,
@@ -172,7 +184,7 @@ class TicketReportPdfExportController extends Controller
                 'user_id' => $user->id,
             ]);
 
-            dispatch(new GeneratePdfReport($report));
+            PdfReportGeneration::dispatch($report);
 
             return response([
                 'message' => 'Report creato con successo',
@@ -193,6 +205,8 @@ class TicketReportPdfExportController extends Controller
     {
 
         $user = $request->user();
+        abort_if($ticketReportPdfExport->is_preview && ! $user->is_admin, 403);
+
         if ($user['is_admin'] != 1) {
             // non è admin
             if ($user['is_company_admin'] != 1) {
@@ -211,6 +225,9 @@ class TicketReportPdfExportController extends Controller
             }
         }
 
+        abort_if(($ticketReportPdfExport->is_preview || $ticketReportPdfExport->preview_id)
+            && ! $ticketReportPdfExport->is_generated, 422, 'Report non disponibile.');
+
         $url = $this->generatedSignedUrlForFile($ticketReportPdfExport->file_path);
 
         return response([
@@ -226,6 +243,8 @@ class TicketReportPdfExportController extends Controller
     {
 
         $user = $request->user();
+        abort_if($ticketReportPdfExport->is_preview && ! $user->is_admin, 403);
+
         // il controllo è così perchè altrimenti stefano che è sia admin che company admin non può scaricare i report
         // perchè se è company admin controllava sempre il company_id, che nel suo caso può essere diverso essendo comunque admin.
         if ($user['is_admin'] != 1) {
@@ -244,6 +263,9 @@ class TicketReportPdfExportController extends Controller
                 ], 401);
             }
         }
+
+        abort_if(($ticketReportPdfExport->is_preview || $ticketReportPdfExport->preview_id)
+            && ! $ticketReportPdfExport->is_generated, 422, 'Report non disponibile.');
 
         $filePath = FileUploadController::storagePathPrefix().$ticketReportPdfExport->file_path;
 
@@ -273,7 +295,10 @@ class TicketReportPdfExportController extends Controller
     private function generatedSignedUrlForFile($path)
     {
 
-        return FileUploadController::generateSignedUrlForFile($path);
+        return FileUploadController::generateSignedUrlForFile(
+            FileUploadController::storagePathPrefix().$path,
+            addStoragePrefix: false,
+        );
     }
 
     /**
@@ -316,6 +341,10 @@ class TicketReportPdfExportController extends Controller
                 return response([
                     'message' => 'Report not found',
                 ], 404);
+            }
+
+            if ($ticketReportPdfExport->is_preview || ($ticketReportPdfExport->preview_id && ! $ticketReportPdfExport->is_generated)) {
+                return response()->json(['message' => 'Serve un report definitivo generato per modificare l’approvazione.'], 422);
             }
 
             // Verifico se il report è stato approvato (quindi collegabile alle fatture tramite il suo identificativo)
@@ -438,24 +467,31 @@ class TicketReportPdfExportController extends Controller
                 ], 401);
             }
 
-            // Cancello il file dal bucket
-            if ($ticketReportPdfExport->is_generated) {
-                $filePath = $ticketReportPdfExport->file_path;
-                $disk = FileUploadController::getStorageDisk();
-                if (Storage::disk($disk)->exists($filePath)) {
-                    Storage::disk($disk)->delete($filePath);
-                }
-            }
-
-            // Imposta come non generato e cancella il messaggio di errore
-            $ticketReportPdfExport->update([
+            $reset = [
                 'is_generated' => false,
                 'error_message' => null,
                 'is_failed' => false,
-            ]);
+            ];
 
-            // Dispatch per rigenerarlo
-            dispatch(new GeneratePdfReport($ticketReportPdfExport, true));
+            if ($ticketReportPdfExport->is_preview || $ticketReportPdfExport->preview_id) {
+                $claimed = $ticketReportPdfExport->newQuery()->whereKey($ticketReportPdfExport->id)
+                    ->where('is_approved_billing', false)
+                    ->where(fn ($query) => $query->where('is_generated', true)->orWhere('is_failed', true))
+                    ->update($reset);
+                if (! $claimed) {
+                    return response()->json(['message' => 'Il report è in corso di generazione o è già stato approvato.'], 409);
+                }
+            } else {
+                if ($ticketReportPdfExport->is_generated) {
+                    $filePath = FileUploadController::storagePathPrefix().$ticketReportPdfExport->file_path;
+                    Storage::disk(FileUploadController::getStorageDisk())->delete($filePath);
+                }
+
+                $ticketReportPdfExport->update($reset);
+            }
+
+            $ticketReportPdfExport->refresh();
+            PdfReportGeneration::dispatch($ticketReportPdfExport, true);
 
             return response([
                 'message' => 'The report is scheduled to be regenerated',
@@ -487,6 +523,11 @@ class TicketReportPdfExportController extends Controller
                     'message' => 'Report not found',
                 ], 404);
             }
+            if (($ticketReportPdfExport->is_preview || $ticketReportPdfExport->preview_id)
+                && ! $ticketReportPdfExport->is_generated && ! $ticketReportPdfExport->is_failed) {
+                return response()->json(['message' => 'Il report è in corso di generazione.'], 409);
+            }
+
             // Verifico se il report è stato approvato (quindi collegabile alle fatture tramite il suo identificativo)
             if ($ticketReportPdfExport->is_approved_billing == 1) {
                 return response([
@@ -494,8 +535,8 @@ class TicketReportPdfExportController extends Controller
                 ], 401);
             }
             // Cancello il file dal bucket
-            if ($ticketReportPdfExport->is_generated) {
-                $filePath = $ticketReportPdfExport->file_path;
+            if ($ticketReportPdfExport->is_generated || $ticketReportPdfExport->is_preview || $ticketReportPdfExport->preview_id) {
+                $filePath = FileUploadController::storagePathPrefix().$ticketReportPdfExport->file_path;
                 $disk = FileUploadController::getStorageDisk();
                 if (Storage::disk($disk)->exists($filePath)) {
                     Storage::disk($disk)->delete($filePath);
@@ -537,6 +578,10 @@ class TicketReportPdfExportController extends Controller
                 return response([
                     'message' => 'Report not found',
                 ], 404);
+            }
+
+            if ($ticketReportPdfExport->is_preview) {
+                return response()->json(['message' => 'Azione disponibile per i report definitivi.'], 422);
             }
 
             if($ticketReportPdfExport->is_approved_billing) {

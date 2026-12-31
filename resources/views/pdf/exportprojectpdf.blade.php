@@ -27,6 +27,10 @@
         <h2>
             <b>Report Progetto</b>
         </h2>
+
+        @if ($is_preview ?? false)
+            <p style="color: #9a3412; font-weight: bold;">ANTEPRIMA · Dati di fatturabilità provvisori</p>
+        @endif
         <h3><b>{{ $project_data['name'] }}</b></h3>
 
         <div class="card">
